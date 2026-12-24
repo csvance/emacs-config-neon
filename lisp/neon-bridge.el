@@ -84,6 +84,47 @@
     (t :inherit success))
   "Face for active Neon connection indicator.")
 
+(defface neon-card-body-face
+  '((((class color) (background dark)) :foreground "#cdd6f4" :background "#24273a")
+    (t :inherit default))
+  "Default prose face inside inline Neon annotation and review cards.")
+
+(defface neon-card-code-face
+  '((((class color) (background dark))
+     :inherit fixed-pitch :foreground "#89dceb" :background "#313244")
+    (t :inherit fixed-pitch))
+  "Inline `code` face inside Neon annotation and review cards.")
+
+(defface neon-card-code-block-face
+  '((((class color) (background dark))
+     :inherit fixed-pitch :foreground "#94e2d5" :background "#181825")
+    (t :inherit fixed-pitch))
+  "Fenced code block face inside Neon annotation and review cards.")
+
+(defface neon-card-bold-face
+  '((((class color) (background dark))
+     :foreground "#f5e0dc" :background "#24273a" :weight bold)
+    (t :weight bold))
+  "Bold text face inside Neon annotation and review cards.")
+
+(defface neon-card-italic-face
+  '((((class color) (background dark))
+     :foreground "#bac2de" :background "#24273a" :slant italic)
+    (t :slant italic))
+  "Italic text face inside Neon annotation and review cards.")
+
+(defface neon-card-bold-italic-face
+  '((((class color) (background dark))
+     :foreground "#f5e0dc" :background "#24273a" :weight bold :slant italic)
+    (t :weight bold :slant italic))
+  "Bold-italic text face inside Neon annotation and review cards.")
+
+(defface neon-card-bullet-face
+  '((((class color) (background dark))
+     :foreground "#cba6f7" :background "#24273a" :weight bold)
+    (t :weight bold))
+  "List bullet / number face inside Neon annotation and review cards.")
+
 ;;;; State & activity log
 
 (defvar neon--overlays nil
@@ -720,52 +761,221 @@ become clickable jump targets inside the diagram."
         (push line out)))
     (nreverse out)))
 
+(defun neon--md-inline (text &optional base-face)
+  "Render basic inline Markdown (`code`, **bold**, *italic*, ***both***) in TEXT.
+Returns a propertized string with Markdown delimiters stripped."
+  (let* ((base (or base-face 'neon-card-body-face))
+         (str (or text ""))
+         (len (length str))
+         (i 0)
+         (parts nil)
+         (plain-start 0)
+         (flush-plain
+          (lambda (end-pos)
+            (when (> end-pos plain-start)
+              (push (propertize (substring str plain-start end-pos) 'face base) parts)))))
+    (while (< i len)
+      (let ((ch (aref str i))
+            (matched nil))
+        (cond
+         ;; Inline `code`
+         ((= ch ?`)
+          (when-let* ((close (string-match "`" str (1+ i)))
+                      ((> close (1+ i))))
+            (funcall flush-plain i)
+            (push (propertize (substring str (1+ i) close) 'face 'neon-card-code-face) parts)
+            (setq i (1+ close) plain-start i matched t)))
+         ;; ***bold italic***
+         ((and (= ch ?*) (string-prefix-p "***" (substring str i)))
+          (when-let* ((close (string-match "\\*\\*\\*" str (+ i 3)))
+                      ((> close (+ i 3))))
+            (funcall flush-plain i)
+            (push (propertize (substring str (+ i 3) close) 'face 'neon-card-bold-italic-face) parts)
+            (setq i (+ close 3) plain-start i matched t)))
+         ;; **bold**
+         ((and (= ch ?*) (string-prefix-p "**" (substring str i)))
+          (when-let* ((close (string-match "\\*\\*" str (+ i 2)))
+                      ((> close (+ i 2))))
+            (funcall flush-plain i)
+            (push (propertize (substring str (+ i 2) close) 'face 'neon-card-bold-face) parts)
+            (setq i (+ close 2) plain-start i matched t)))
+         ;; *italic* (avoid matching stray "* " bullets or spaces right after *)
+         ((and (= ch ?*) (< (1+ i) len) (/= (aref str (1+ i)) ?\s))
+          (when-let* ((close (string-match "\\*" str (1+ i)))
+                      ((> close (1+ i)))
+                      ((/= (aref str (1- close)) ?\s)))
+            (funcall flush-plain i)
+            (push (propertize (substring str (1+ i) close) 'face 'neon-card-italic-face) parts)
+            (setq i (1+ close) plain-start i matched t)))
+         ;; _italic_ only at non-word boundaries so snake_case stays intact
+         ((and (= ch ?_)
+               (or (= i 0) (not (eq (char-syntax (aref str (1- i))) ?w)))
+               (< (1+ i) len)
+               (/= (aref str (1+ i)) ?\s)
+               (/= (aref str (1+ i)) ?_))
+          (when-let* ((close (string-match "_" str (1+ i)))
+                      ((> close (1+ i)))
+                      ((/= (aref str (1- close)) ?\s))
+                      ((or (= (1+ close) len)
+                           (not (eq (char-syntax (aref str (1+ close))) ?w)))))
+            (funcall flush-plain i)
+            (push (propertize (substring str (1+ i) close) 'face 'neon-card-italic-face) parts)
+            (setq i (1+ close) plain-start i matched t))))
+        (unless matched
+          (setq i (1+ i)))))
+    (funcall flush-plain len)
+    (apply #'concat (nreverse parts))))
+
+(defun neon--md-split-words (pstr)
+  "Split propertized string PSTR on ASCII spaces, preserving all text properties."
+  (let ((len (length pstr))
+        (i 0)
+        (words nil))
+    (while (< i len)
+      (while (and (< i len) (= (aref pstr i) ?\s)) (setq i (1+ i)))
+      (let ((start i))
+        (while (and (< i len) (/= (aref pstr i) ?\s)) (setq i (1+ i)))
+        (when (> i start)
+          (push (substring pstr start i) words))))
+    (nreverse words)))
+
+(defun neon--md-wrap-line (prefix pstr width cont-indent base-face)
+  "Wrap propertized PSTR to WIDTH with initial PREFIX and continuation CONT-INDENT."
+  (let* ((words (neon--md-split-words pstr))
+         (space (propertize " " 'face base-face))
+         (cont (propertize cont-indent 'face base-face))
+         (cur prefix)
+         (cur-w (string-width prefix))
+         (has-word nil)
+         (out nil))
+    (if (null words)
+        (list prefix)
+      (dolist (w words)
+        (let ((ww (string-width w)))
+          (cond
+           ((not has-word)
+            (setq cur (concat cur w)
+                  cur-w (+ cur-w ww)
+                  has-word t))
+           ((<= (+ cur-w 1 ww) width)
+            (setq cur (concat cur space w)
+                  cur-w (+ cur-w 1 ww)))
+           (t
+            (push cur out)
+            (setq cur (concat cont w)
+                  cur-w (+ (string-width cont) ww))))))
+      (push cur out)
+      (nreverse out))))
+
+(defun neon--render-markdown-lines (text width &optional base-face)
+  "Render basic Markdown TEXT into wrapped (PROPERTIZED-LINE . PAD-FACE) pairs.
+Supports fenced ``` code blocks, `inline code`, **bold**, *italic*, headings,
+and bullet/numbered lists."
+  (let ((base (or base-face 'neon-card-body-face))
+        (in-fence nil)
+        (out nil))
+    (dolist (raw (split-string (or text "") "\n"))
+      (cond
+       ;; Fenced code block delimiter ```
+       ((string-match "^[ \t]*```\\([^ \t]*\\)" raw)
+        (setq in-fence (not in-fence)))
+       ;; Inside fenced code block: verbatim monospace with subtle left bar
+       (in-fence
+        (let ((bar (propertize "▏ " 'face '(:foreground "#6c7086" :background "#181825")))
+              (code (propertize raw 'face 'neon-card-code-block-face)))
+          (push (cons (concat bar code) 'neon-card-code-block-face) out)))
+       ;; Blank line
+       ((string-match-p "^[ \t]*$" raw)
+        (push (cons "" base) out))
+       ;; Markdown heading (# / ## / ###)
+       ((string-match "^[ \t]*#+[ \t]+\\(.+\\)$" raw)
+        (let* ((hface '(:foreground "#cba6f7" :background "#24273a" :weight bold))
+               (pstr (neon--md-inline (match-string 1 raw) hface)))
+          (dolist (l (neon--md-wrap-line "" pstr width "" hface))
+            (push (cons l base) out))))
+       ;; Unordered bullet list (- item / * item)
+       ((string-match "^\\([ \t]*\\)[-*][ \t]+\\(.+\\)$" raw)
+        (let* ((lead (match-string 1 raw))
+               (body (match-string 2 raw))
+               (pref (concat (propertize lead 'face base)
+                             (propertize "• " 'face 'neon-card-bullet-face)))
+               (cont (concat lead "  "))
+               (pstr (neon--md-inline body base)))
+          (dolist (l (neon--md-wrap-line pref pstr width cont base))
+            (push (cons l base) out))))
+       ;; Numbered list (1. item)
+       ((string-match "^\\([ \t]*\\)\\([0-9]+\\.\\)[ \t]+\\(.+\\)$" raw)
+        (let* ((lead (match-string 1 raw))
+               (num (match-string 2 raw))
+               (body (match-string 3 raw))
+               (pref (concat (propertize lead 'face base)
+                             (propertize (concat num " ") 'face 'neon-card-bullet-face)))
+               (cont (concat lead (make-string (1+ (length num)) ?\s)))
+               (pstr (neon--md-inline body base)))
+          (dolist (l (neon--md-wrap-line pref pstr width cont base))
+            (push (cons l base) out))))
+       ;; Normal paragraph line (preserving leading indent)
+       (t
+        (let* ((lead (if (string-match "^\\([ \t]+\\)" raw) (match-string 1 raw) ""))
+               (rest (substring raw (length lead)))
+               (pref (propertize lead 'face base))
+               (pstr (neon--md-inline rest base)))
+          (dolist (l (neon--md-wrap-line pref pstr width lead base))
+            (push (cons l base) out))))))
+    (or (nreverse out) (list (cons "" base)))))
+
 (defun neon--render-annotation-card (indent title body hex collapsed map)
   "Render a Catppuccin callout card (or collapsed pill) with INDENT and HEX color."
   (let* ((border-face `(:foreground ,hex))
          (title-face `(:foreground ,hex :weight bold :background "#24273a"))
-         (body-face '(:foreground "#cdd6f4" :background "#24273a" :slant italic))
          (glyph (if collapsed "▸" "▾"))
          (hint (if collapsed " (click to expand)" " (click to collapse)"))
+         (styled-title (neon--md-inline title title-face))
+         (title-w (string-width styled-title))
          (tip (if (and body (not (string-empty-p body)))
                   (format "%s\n\n%s" title body)
                 title)))
     (if collapsed
         (concat
          indent
-         (propertize (format "╭─ %s ◆ %s%s ─╮"
-                             glyph title (propertize hint 'face '(:foreground "#6c7086")))
-                     'face title-face
+         (propertize (concat (propertize (format "╭─ %s ◆ " glyph) 'face title-face)
+                             styled-title
+                             (propertize hint 'face '(:foreground "#6c7086" :background "#24273a"))
+                             (propertize " ─╮" 'face title-face))
                      'mouse-face 'highlight
                      'keymap map
                      'pointer 'hand
                      'help-echo tip)
          "\n")
       (let* ((width 68)
-             (wrapped (if (and body (not (string-empty-p body)))
-                          (neon--wrap-text body width)
-                        nil))
-             (inner-w (max width (+ (length title) 8)
-                           (if wrapped (apply #'max (mapcar #'length wrapped)) 0)))
-             (pad-len (max 2 (- inner-w (length title) 5)))
+             (rows (if (and body (not (string-empty-p body)))
+                       (neon--render-markdown-lines body width 'neon-card-body-face)
+                     nil))
+             (inner-w (max width (+ title-w 8)
+                           (if rows (apply #'max (mapcar (lambda (r) (string-width (car r))) rows)) 0)))
+             (pad-len (max 2 (- inner-w title-w 5)))
              (header (concat
                       indent
                       (propertize "╭─ " 'face border-face)
-                      (propertize (format "%s ◆ %s " glyph title)
-                                  'face title-face
+                      (propertize (concat (propertize (format "%s ◆ " glyph) 'face title-face)
+                                          styled-title
+                                          (propertize " " 'face title-face))
                                   'mouse-face 'highlight
                                   'keymap map
                                   'pointer 'hand
                                   'help-echo "Click to collapse annotation")
                       (propertize (concat (make-string pad-len ?─) "╮") 'face border-face)))
              (body-lines
-              (mapcar (lambda (l)
-                        (let ((pad (make-string (max 0 (- inner-w (length l))) ?\s)))
+              (mapcar (lambda (row)
+                        (let* ((l (car row))
+                               (pface (cdr row))
+                               (pad (propertize (make-string (max 0 (- inner-w (string-width l))) ?\s)
+                                                'face pface)))
                           (concat indent
                                   (propertize "│ " 'face border-face)
-                                  (propertize (concat l pad) 'face body-face)
+                                  l pad
                                   (propertize " │" 'face border-face))))
-                      wrapped))
+                      rows))
              (footer (concat indent
                              (propertize (concat "╰" (make-string (+ inner-w 2) ?─) "╯")
                                          'face border-face))))

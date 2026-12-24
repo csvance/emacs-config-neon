@@ -39,6 +39,7 @@
 (declare-function neon--schedule-pane-redraw "neon-bridge")
 (declare-function neon--diagram-colorize-chrome "neon-bridge")
 (declare-function neon--wrap-text "neon-bridge")
+(declare-function neon--render-markdown-lines "neon-bridge")
 (declare-function neon-bridge-show-diagram "neon-bridge")
 (declare-function neon-bridge-start-walkthrough "neon-bridge")
 (declare-function neon-layout-single "neon-bridge")
@@ -350,14 +351,17 @@ When DRAFTING is non-nil, render as a live preview badge while editing."
                         (format "✎ Drafting Comment #%d" id)
                       (format "✎ Review Comment #%d" id)))
              (hint (if drafting " (live)" " (click to edit)"))
-             (display-text (if (and drafting (string-empty-p (string-trim text)))
+             (empty-draft (and drafting (string-empty-p (string-trim text))))
+             (display-text (if empty-draft
                                "(type your comment below — C-c C-c / C-RET to save)"
                              (if drafting (concat text "▏") text)))
              (width 66)
-             (wrapped (neon-review--wrap-multiline display-text width))
-             (header-len (+ (length title) (length hint)))
+             (rows (if empty-draft
+                       (list (cons (propertize display-text 'face hint-face) hint-face))
+                     (neon--render-markdown-lines display-text width 'neon-card-body-face)))
+             (header-len (+ (string-width title) (string-width hint)))
              (inner-w (max width (+ header-len 6)
-                           (if wrapped (apply #'max (mapcar #'length wrapped)) 0)))
+                           (if rows (apply #'max (mapcar (lambda (r) (string-width (car r))) rows)) 0)))
              (pad-len (max 2 (- inner-w header-len 3)))
              (click-map (unless drafting
                           (let ((m (make-sparse-keymap)))
@@ -380,16 +384,16 @@ When DRAFTING is non-nil, render as a live preview badge while editing."
                              title-chunk
                              (propertize (concat (make-string pad-len ?─) "╮") 'face border-face)))
              (body-lines
-              (mapcar (lambda (l)
-                        (let ((pad (make-string (max 0 (- inner-w (length l))) ?\s)))
+              (mapcar (lambda (row)
+                        (let* ((l (car row))
+                               (pface (cdr row))
+                               (pad (propertize (make-string (max 0 (- inner-w (string-width l))) ?\s)
+                                                'face pface)))
                           (concat indent
                                   (propertize "│ " 'face border-face)
-                                  (propertize (concat l pad)
-                                              'face (if (and drafting (string-empty-p (string-trim text)))
-                                                        hint-face
-                                                      body-face))
+                                  l pad
                                   (propertize " │" 'face border-face))))
-                      wrapped))
+                      rows))
              (footer (concat indent
                              (propertize (concat "╰" (make-string (+ inner-w 2) ?─) "╯")
                                          'face border-face))))
