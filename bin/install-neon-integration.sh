@@ -6,13 +6,16 @@ set -euo pipefail
 EMACS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GEMINI_CFG="${HOME}/.gemini/config"
 MCP_DST="${GEMINI_CFG}/mcp_config.json"
-SKILL_DST="${GEMINI_CFG}/skills/emacs-control/SKILL.md"
 
-mkdir -p "${GEMINI_CFG}/skills/emacs-control"
-
-# Install/update skill
-cp "${EMACS_DIR}/neon/skills/emacs-control/SKILL.md" "${SKILL_DST}"
-echo "Installed skill -> ${SKILL_DST}"
+# Install/update all bundled skills under neon/skills/
+for skill_dir in "${EMACS_DIR}"/neon/skills/*/; do
+  [ -f "${skill_dir}SKILL.md" ] || continue
+  skill_name="$(basename "${skill_dir}")"
+  dst_dir="${GEMINI_CFG}/skills/${skill_name}"
+  mkdir -p "${dst_dir}"
+  cp "${skill_dir}SKILL.md" "${dst_dir}/SKILL.md"
+  echo "Installed skill -> ${dst_dir}/SKILL.md"
+done
 
 # Merge mcpServers.emacs into ~/.gemini/config/mcp_config.json without clobbering existing servers
 python3 - "${EMACS_DIR}" "${MCP_DST}" <<'PY'

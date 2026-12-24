@@ -28,7 +28,7 @@ A minimal, modeless, JetBrains-inspired **Emacs 31+** configuration focused on *
    ```bash
    ~/.emacs.d/bin/install-neon-integration.sh
    ```
-   This registers the `emacs` MCP server in `~/.gemini/config/mcp_config.json` and installs the `emacs-control` skill in `~/.gemini/config/skills/emacs-control/SKILL.md`.
+   This registers the `emacs` MCP server in `~/.gemini/config/mcp_config.json` and installs the bundled skills (`emacs-control` and `codebase-diagram`) into `~/.gemini/config/skills/`.
 
 3. **Launch Emacs**:
    First launch installs MELPA/NonGNU ELPA packages automatically (with native compilation). After startup, optionally run:
