@@ -1,10 +1,6 @@
 ---
 name: emacs-control
-description: >-
-  Control the user's live Emacs IDE (via the `emacs` MCP server) to inspect
-  editor state, read JETLS diagnostics, open files with highlights, bring up
-  Magit to review changes, launch interactive guided walkthroughs, display
-  rendered Markdown reports, and evaluate code in the shared Julia REPL.
+description: "Control the user's live Emacs IDE (via the `emacs` MCP server) to inspect editor state, read Flymake/JETLS diagnostics, open files with highlights, bring up Magit to review changes, launch interactive guided walkthroughs, attach inline annotations, display rendered Markdown reports or clickable diagrams, evaluate code in the shared Julia REPL, and run Elisp. Use proactively when editing code, referencing what the user is looking at, reviewing diffs, or explaining code while Emacs is open."
 ---
 
 # Emacs Live Control Workflow

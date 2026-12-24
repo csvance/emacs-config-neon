@@ -83,9 +83,25 @@ def decode_elisp_string(raw: str) -> str:
     return text
 
 
+def find_emacsclient() -> str:
+    """Locate emacsclient on PATH or common macOS/Linux installation paths."""
+    found = shutil.which("emacsclient")
+    if found:
+        return found
+    for candidate in (
+        "/opt/homebrew/bin/emacsclient",
+        "/usr/local/bin/emacsclient",
+        "/Applications/Emacs.app/Contents/MacOS/bin/emacsclient",
+        "/usr/bin/emacsclient",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "emacsclient"
+
+
 def run_emacsclient(elisp_expr: str, timeout: int = 20) -> tuple[bool, str]:
     """Execute ELISP_EXPR in the live Emacs server via emacsclient."""
-    cmd = ["emacsclient", "--eval", elisp_expr]
+    cmd = [find_emacsclient(), "--eval", elisp_expr]
     socket_name = os.environ.get("EMACS_SOCKET_NAME")
     server_file = os.environ.get("EMACS_SERVER_FILE")
     if socket_name:
@@ -590,6 +606,7 @@ def handle_message(msg: dict[str, Any]) -> None:
                     "protocolVersion": client_version,
                     "capabilities": {"tools": {}},
                     "serverInfo": SERVER_INFO,
+                    "instructions": SERVER_INSTRUCTIONS,
                 },
             }
         )
@@ -599,6 +616,12 @@ def handle_message(msg: dict[str, Any]) -> None:
         send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+    elif method == "resources/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"resources": []}})
+    elif method == "resources/templates/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"resourceTemplates": []}})
+    elif method == "prompts/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": []}})
     elif method == "tools/call":
         tool_name = params.get("name", "")
         tool_args = params.get("arguments") or {}
@@ -629,7 +652,10 @@ def handle_message(msg: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    for line in sys.stdin:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
         line = line.strip()
         if not line:
             continue
@@ -637,6 +663,7 @@ def main() -> int:
             msg = json.loads(line)
         except json.JSONDecodeError as exc:
             sys.stderr.write(f"emacs-mcp-server: invalid JSON: {exc}\n")
+            sys.stderr.flush()
             continue
         handle_message(msg)
     return 0

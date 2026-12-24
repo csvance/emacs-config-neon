@@ -834,9 +834,10 @@ Each annotation object supports:
   (neon--json `(:ok t)))
 
 (defun neon-bridge-eval (elisp-string)
-  "Evaluate arbitrary ELISP-STRING in Emacs and return JSON result."
+  "Evaluate arbitrary ELISP-STRING in Emacs and return JSON result.
+Supports one or more top-level Elisp forms."
   (condition-case err
-      (let ((val (eval (read elisp-string) t)))
+      (let ((val (eval (read (concat "(progn " elisp-string "\n)")) t)))
         (neon--log "Eval: %s" (truncate-string-to-width elisp-string 50 nil nil "…"))
         (neon--json `(:ok t :result ,(prin1-to-string val))))
     (error

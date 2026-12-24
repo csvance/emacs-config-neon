@@ -1,10 +1,6 @@
 ---
 name: codebase-diagram
-description: >-
-  Visualize and navigate a codebase inside Emacs using zero-image, Catppuccin-colored
-  clickable Unicode diagrams (`emacs_show_diagram`). Use when the user asks to
-  understand how a subsystem, compiler pipeline, call graph, data flow, or
-  multi-file change works, or wants an interactive map of the code.
+description: "Visualize and navigate a codebase inside Emacs using zero-image, Catppuccin-colored clickable Unicode diagrams (`emacs_show_diagram` on the `emacs` MCP server). Use when the user asks to understand how a subsystem, compiler pipeline, call graph, data flow, or multi-file change works, or wants an interactive map of the code."
 ---
 
 # Interactive Codebase Diagrams in Emacs

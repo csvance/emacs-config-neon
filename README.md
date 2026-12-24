@@ -1,11 +1,11 @@
 # emacs-config-neon
 
-A minimal, modeless, JetBrains-inspired **Emacs 31+** configuration focused on **Julia + JETLS + Bazel** and **direct live control by Neon (Antigravity)**.
+A minimal, modeless, JetBrains-inspired **Emacs 31+** configuration focused on **Julia + JETLS + Bazel** and **direct live control by Neon (Antigravity)** — with full MCP & skills compatibility for **Claude Code** as well.
 
 ## Highlights
 
 - **Neon Live Control (`lisp/neon-bridge.el` + `bin/emacs-mcp-server.py`)**:
-  - Starts the Emacs server automatically; a zero-dependency Python 3 MCP server exposes live Emacs tools directly to Neon.
+  - Starts the Emacs server automatically; a zero-dependency Python 3 MCP server exposes live Emacs tools directly to Neon (Antigravity) and Claude Code.
   - Neon can inspect your active file/cursor/selection, read live JETLS diagnostics, open files to highlighted line ranges with header notes, launch interactive multi-stop **guided walkthroughs**, display **zero-image clickable Unicode diagrams** (`*neon: ...*`), pop open **Magit** diffs/status side-by-side, render Markdown reports with box-drawn tables, evaluate code in your shared Julia REPL, or run arbitrary Elisp.
 - **Julia + MLIR + Bazel**:
   - Tree-sitter (`julia-ts-mode`), Eglot + JETLS (auto-instantiate), async Runic.jl formatter (`F3 u`), named multi-REPL `eat` sessions (`--project` + Revise), clickable `Pkg.test()` stacktraces, automatic Catppuccin **MLIR syntax highlighting** inside Julia REPLs & `.mlir` files (`lisp/mlir-highlight.el`), and `bazel` mode.
@@ -24,11 +24,13 @@ A minimal, modeless, JetBrains-inspired **Emacs 31+** configuration focused on *
    ```
    Add your Julia repos to `my/projects`.
 
-2. **Connect Neon (Antigravity) to Emacs**:
+2. **Connect Neon (Antigravity) and/or Claude Code to Emacs**:
    ```bash
    ~/.emacs.d/bin/install-neon-integration.sh
    ```
-   This registers the `emacs` MCP server in `~/.gemini/config/mcp_config.json` and installs the bundled skills (`emacs-control` and `codebase-diagram`) into `~/.gemini/config/skills/`.
+   This auto-detects installed clients (or pass `--neon`, `--claude`, or `--all`):
+   - **Neon (Antigravity)**: registers the `emacs` MCP server in `~/.gemini/config/mcp_config.json` and installs bundled skills (`emacs-control`, `codebase-diagram`) into `~/.gemini/config/skills/`.
+   - **Claude Code**: registers the user-scope `emacs` MCP server in `~/.claude.json`, installs bundled skills into `~/.claude/skills/`, and pre-approves the non-destructive read/UI Emacs tools in `~/.claude/settings.json` (pass `--allow-all-emacs-tools` to also pre-approve `emacs_eval`, `emacs_julia_eval`, and `emacs_run_compile`). Verify with `claude mcp list`.
 
 3. **Launch Emacs**:
    First launch installs MELPA/NonGNU ELPA packages automatically (with native compilation). After startup, optionally run:
