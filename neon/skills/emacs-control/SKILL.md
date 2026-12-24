@@ -8,6 +8,28 @@ description: "Control the user's live Emacs IDE (via the `emacs` MCP server) to 
 When the `emacs` MCP server is connected, treat Emacs as your shared visual
 workspace with the user — not just a text editor on disk.
 
+## Session Identification & Zero-Copy-Paste Listening
+
+When running alongside multiple Neon or Claude Code terminals (even in the same repo):
+
+1. **Identify this session early**:
+   - Call `emacs_register_session(label="<2-5 word topic>", repo="<workspace>")`
+     as soon as the user's task is clear (and update it if the topic shifts) so
+     Emacs's `*neon*` sidebar and right-click menu show a clear name (e.g.
+     `● Neon: MPI comm lowering` vs `● Claude: Shardy padding`).
+2. **Zero-copy-paste Emacs events**:
+   - `emacs_register_session` returns a `watch_cmd` (`python3 -u .../bin/emacs-watch-events.py --session <id>`).
+   - When the user asks you to listen for Emacs actions (or right after starting
+     a code review), arm a listener so right-click **Explain** actions and
+     Review **`S` Submit** wake this exact session automatically:
+     - In **Antigravity (`agy`)**: run `watch_cmd` in the background (`run_command` with `WaitMsBeforeAsync: 500`) for zero-timeout reactive wakeup; after handling an event, re-arm it if the user is still exploring/reviewing.
+     - In **Claude Code**: run `watch_cmd` as a background task or call `emacs_wait_event`.
+3. **Match the requested visual style**:
+   - For `"annotate"` or focused `"ask"` questions (e.g. "what is this flag?"),
+     default to **inline annotation cards (`emacs_annotate`)** right on the code
+     without adding an unsolicited diagram unless the question is about
+     multi-component architecture or the user chose `"diagram"` / `"diagram+annotate"`.
+
 ## When to use Emacs tools proactively
 
 1. **Orient from what the user is looking at**:

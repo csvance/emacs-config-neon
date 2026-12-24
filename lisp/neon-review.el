@@ -34,6 +34,8 @@
 (declare-function neon--maybe-raise "neon-bridge")
 (declare-function neon--log "neon-bridge")
 (declare-function neon--json "neon-bridge")
+(declare-function neon--dispatch-event "neon-bridge")
+(declare-function neon--session-short-name "neon-bridge")
 (declare-function neon--schedule-pane-redraw "neon-bridge")
 (declare-function neon--diagram-colorize-chrome "neon-bridge")
 (declare-function neon--wrap-text "neon-bridge")
@@ -1727,7 +1729,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
   (neon-review-submit))
 
 (defun neon-review-submit ()
-  "Finalize current review feedback and copy a handoff prompt for the agent."
+  "Finalize current review feedback and route to the owning agent (or clipboard)."
   (interactive)
   (unless neon-review--session (user-error "No active Neon review"))
   (plist-put neon-review--session :submitted t)
@@ -1740,10 +1742,23 @@ Live-updates a Catppuccin badge directly above the code line as you type."
                      (format "Review signed off (%d/%d commits approved) — check emacs_review_feedback to finalize."
                              (plist-get counts :approved) (plist-get counts :total))
                    (format "Please address my Emacs code review feedback via emacs_review_feedback (%d changes requested, %d open comments)."
-                           (plist-get counts :changes_requested) (plist-get counts :open_comments)))))
-    (kill-new prompt)
+                           (plist-get counts :changes_requested) (plist-get counts :open_comments))))
+         (owner (plist-get neon-review--session :owner_session_id))
+         (event `(:type "review_submitted"
+                  :title ,(or (plist-get neon-review--session :title) "")
+                  :repo ,(or (plist-get neon-review--session :repo) "")
+                  :overall_verdict ,verdict
+                  :summary ,counts
+                  :prompt ,prompt))
+         (dispatch (if (fboundp 'neon--dispatch-event)
+                       (neon--dispatch-event event owner)
+                     (cons 'clipboard nil))))
     (neon--log "Submitted review (%s)" verdict)
-    (message "%s  [copied to clipboard]" prompt)))
+    (if (eq (car dispatch) 'sent)
+        (message "◆ Review (%s) sent directly to %s!"
+                 verdict (neon--session-short-name (cdr dispatch)))
+      (kill-new prompt)
+      (message "%s  [copied to clipboard]" prompt))))
 
 (defun neon-review-clear ()
   "End the active review session and clear all review overlays."
@@ -1775,6 +1790,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
                       (or (when-let* ((p (project-current nil))) (project-root p))
                           default-directory)))))
          (base (plist-get data :base))
+         (owner-sid (plist-get data :owner_session_id))
          (overview-diagram (plist-get data :overview_diagram))
          (overview-links (append (plist-get data :overview_links) nil))
          (raw-commits (plist-get data :commits))
@@ -1821,6 +1837,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
               (list :title title
                     :repo repo
                     :base base
+                    :owner_session_id (or owner-sid (and preserve prev (plist-get prev :owner_session_id)))
                     :overview_diagram overview-diagram
                     :overview_links overview-links
                     :commits commits

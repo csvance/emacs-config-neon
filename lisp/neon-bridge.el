@@ -101,6 +101,12 @@
 (defvar neon--pending-request nil
   "Latest right-click explain/ask request queued from Emacs for the agent.")
 
+(defvar neon--sessions nil
+  "List of live connected MCP agent session plists discovered in `neon--session-dir'.")
+
+(defvar neon--target-session-id nil
+  "Explicitly selected target `:session_id' for routing Emacs actions, or nil.")
+
 (defvar neon--last-status "ready"
   "Short status string shown in the mode-line / sidebar.")
 
@@ -122,6 +128,154 @@
 (defun neon--json (obj)
   "Serialize OBJ to a JSON string using Emacs's native serializer."
   (json-serialize obj :null-object :null :false-object :false))
+
+;;;; Multi-session MCP Registry & Event Bus (/tmp/neon-emacs-<uid>/)
+
+(defun neon--session-dir ()
+  "Return the per-user temporary directory holding live MCP session files."
+  (format "/tmp/neon-emacs-%d" (user-uid)))
+
+(defun neon--pid-alive-p (pid)
+  "Return non-nil if OS process PID is currently alive."
+  (and (integerp pid)
+       (> pid 0)
+       (not (null (process-attributes pid)))))
+
+(defun neon--scan-sessions ()
+  "Scan `neon--session-dir' for live MCP sessions, pruning dead ones."
+  (let ((dir (neon--session-dir))
+        (found nil))
+    (when (file-directory-p dir)
+      (dolist (file (directory-files dir t "\\.json\\'"))
+        (unless (string-prefix-p "." (file-name-nondirectory file))
+          (condition-case nil
+              (let* ((raw (with-temp-buffer
+                            (insert-file-contents file)
+                            (buffer-string)))
+                     (sess (json-parse-string raw
+                                              :object-type 'plist
+                                              :array-type 'list
+                                              :null-object nil
+                                              :false-object nil))
+                     (pid (plist-get sess :pid))
+                     (wpid (plist-get sess :watcher_pid))
+                     (sid (plist-get sess :session_id)))
+                (if (not (neon--pid-alive-p pid))
+                    (progn
+                      (ignore-errors (delete-file file))
+                      (when sid
+                        (ignore-errors
+                          (delete-file (expand-file-name (format "%s.inbox.jsonl" sid) dir)))))
+                  ;; If watcher_pid died unexpectedly, clear stale listening flag
+                  (when (and wpid (not (neon--pid-alive-p wpid)))
+                    (plist-put sess :listening nil))
+                  (push sess found)))
+            (error nil)))))
+    (setq neon--sessions
+          (sort found
+                (lambda (a b)
+                  (let ((la (if (plist-get a :listening) 1 0))
+                        (lb (if (plist-get b :listening) 1 0)))
+                    (if (/= la lb)
+                        (> la lb)
+                      (> (or (plist-get a :updated_at) 0)
+                         (or (plist-get b :updated_at) 0)))))))
+    ;; Clear pinned target if that session exited
+    (when (and neon--target-session-id
+               (not (seq-find (lambda (s)
+                                (equal (plist-get s :session_id) neon--target-session-id))
+                              neon--sessions)))
+      (setq neon--target-session-id nil))
+    neon--sessions))
+
+(defun neon--refresh-sessions ()
+  "Rescan connected MCP sessions and redraw the `*neon*' sidebar."
+  (neon--scan-sessions)
+  (neon--schedule-pane-redraw)
+  (length neon--sessions))
+
+(defun neon--session-short-name (sess)
+  "Compact human-readable name for session SESS."
+  (let ((client (or (plist-get sess :client) "Agent"))
+        (label (plist-get sess :label))
+        (repo (plist-get sess :repo))
+        (tty (plist-get sess :tty)))
+    (cond
+     ((and label (not (string-empty-p label)))
+      (format "%s: %s" client label))
+     ((and repo tty)
+      (format "%s [%s · %s]" client repo tty))
+     (repo (format "%s [%s]" client repo))
+     (t (or (plist-get sess :session_id) client)))))
+
+(defun neon--session-full-name (sess)
+  "Detailed label for session SESS used in completion pickers."
+  (let* ((listening (plist-get sess :listening))
+         (dot (if listening "●" "○"))
+         (state (if listening "listening" "idle"))
+         (client (or (plist-get sess :client) "Agent"))
+         (repo (or (plist-get sess :repo) "?"))
+         (branch (plist-get sess :branch))
+         (tty (plist-get sess :tty))
+         (label (plist-get sess :label))
+         (meta (concat repo
+                       (if (and branch (not (string-empty-p branch))) (concat "@" branch) "")
+                       (if (and tty (not (string-empty-p tty))) (concat " · " tty) ""))))
+    (format "%s %s [%s]%s (%s)"
+            dot client meta
+            (if (and label (not (string-empty-p label))) (concat " — " label) "")
+            state)))
+
+(defun neon--resolve-target-session (&optional preferred-id)
+  "Choose the best live MCP session to receive an Emacs event.
+Honors PREFERRED-ID, then pinned `neon--target-session-id', then a listening
+session matching the active project, then any listening session."
+  (neon--scan-sessions)
+  (let ((cur-root (when-let* ((p (project-current nil)))
+                    (directory-file-name (expand-file-name (project-root p))))))
+    (or (and preferred-id
+             (seq-find (lambda (s) (equal (plist-get s :session_id) preferred-id))
+                       neon--sessions))
+        (and neon--target-session-id
+             (seq-find (lambda (s) (equal (plist-get s :session_id) neon--target-session-id))
+                       neon--sessions))
+        (and cur-root
+             (seq-find (lambda (s)
+                         (and (plist-get s :listening)
+                              (plist-get s :cwd)
+                              (file-equal-p (plist-get s :cwd) cur-root)))
+                       neon--sessions))
+        (seq-find (lambda (s) (plist-get s :listening)) neon--sessions)
+        (car neon--sessions))))
+
+(defun neon-select-target-session ()
+  "Choose which connected Neon / Claude Code terminal receives Emacs actions."
+  (interactive)
+  (neon--scan-sessions)
+  (if (null neon--sessions)
+      (user-error "No live Neon / Claude Code MCP sessions connected")
+    (let* ((choices (mapcar (lambda (s) (cons (neon--session-full-name s)
+                                              (plist-get s :session_id)))
+                            neon--sessions))
+           (picked (completing-read "Target agent session: " choices nil t))
+           (sid (cdr (assoc picked choices))))
+      (setq neon--target-session-id sid)
+      (neon--schedule-pane-redraw)
+      (message "◆ Target agent -> %s" picked))))
+
+(defun neon--dispatch-event (event &optional preferred-session-id)
+  "Deliver EVENT plist to a listening target MCP session's inbox if available.
+Returns (STATUS . SESSION) where STATUS is `sent' or `clipboard'."
+  (let ((target (neon--resolve-target-session preferred-session-id)))
+    (if (and target (plist-get target :listening))
+        (let* ((sid (plist-get target :session_id))
+               (inbox (expand-file-name (format "%s.inbox.jsonl" sid) (neon--session-dir)))
+               (payload (concat (neon--json event) "\n")))
+          (make-directory (neon--session-dir) t)
+          (let ((coding-system-for-write 'utf-8))
+            (write-region payload nil inbox 'append 'silent))
+          (cons 'sent target))
+      (cons 'clipboard target))))
 
 ;;;; Server management
 
@@ -939,6 +1093,13 @@ Supports one or more top-level Elisp forms."
       (require 'neon-review)
       (neon-review-open-commit ridx)
       t))
+   ((when-let* ((sid (get-text-property (point) 'neon-session-id)))
+      (setq neon--target-session-id sid)
+      (neon--pane-redraw)
+      (when-let* ((s (seq-find (lambda (x) (equal (plist-get x :session_id) sid))
+                               neon--sessions)))
+        (message "◆ Target agent -> %s" (neon--session-full-name s)))
+      t))
    ((get-text-property (point) 'neon-pending-request)
     (when-let* ((prompt (and neon--pending-request
                              (plist-get neon--pending-request :prompt))))
@@ -975,6 +1136,30 @@ Supports one or more top-level Elisp forms."
         (if (neon-server-running-p)
             (insert (propertize "● Server live" 'face 'neon-status-ok-face) "\n")
           (insert (propertize "○ Server stopped" 'face 'warning) "\n"))
+        ;; Connected MCP Agent Sessions
+        (neon--scan-sessions)
+        (when neon--sessions
+          (let ((active (neon--resolve-target-session)))
+            (insert "\n"
+                    (propertize (format "Agents (%d)" (length neon--sessions))
+                                'face 'font-lock-function-name-face)
+                    "\n")
+            (dolist (s neon--sessions)
+              (let* ((sid (plist-get s :session_id))
+                     (listening (plist-get s :listening))
+                     (selected (and active (equal sid (plist-get active :session_id))))
+                     (prefix (if selected "▸ " "  "))
+                     (dot (if listening
+                              (propertize "●" 'face 'neon-status-ok-face)
+                            (propertize "○" 'face 'shadow)))
+                     (short (truncate-string-to-width (neon--session-short-name s) 22 nil nil "…")))
+                (insert (propertize (concat prefix dot " " short neon--row-fill)
+                                    'neon-session-id sid
+                                    'face (if selected 'bold 'default)
+                                    'mouse-face 'highlight
+                                    'help-echo (format "%s\nClick or RET to target this agent"
+                                                       (neon--session-full-name s)))
+                        "\n")))))
         ;; Active code review
         (when (and (boundp 'neon-review--session) neon-review--session
                    (fboundp 'neon-review-insert-sidebar-section))
@@ -1174,7 +1359,7 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
              (format "Walk me through %s and its surrounding flow in Emacs using emacs_start_walkthrough with inline annotations."
                      subj))
             ("ask"
-             (format "About %s: %s (show your explanation visually in Emacs with emacs_annotate and/or emacs_show_diagram)."
+             (format "About %s: %s (explain inline directly on the code using emacs_annotate; only add a diagram if the question asks about multi-component architecture)."
                      subj (or question "")))
             (_ (format "Explain %s visually in Emacs." subj)))))
     (setq neon--pending-request
@@ -1183,14 +1368,36 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
                         :question question
                         :prompt prompt
                         :created_at (format-time-string "%H:%M:%S"))))
-    (kill-new prompt)
-    (neon--log "Queued %s for %s:%d"
-               style (if file (file-name-nondirectory file) buf-name) sline)
-    (neon--schedule-pane-redraw)
-    (message "◆ Copied Neon %s prompt (%s) — paste into Neon / Claude Code"
-             style (if file
-                       (format "%s:%d-%d" (file-name-nondirectory file) sline eline)
-                     buf-name))))
+    (let* ((event `(:type "explain_request"
+                    :style ,style
+                    :file ,(or file :null)
+                    :buffer ,(or buf-name :null)
+                    :start_line ,sline
+                    :end_line ,eline
+                    :symbol ,(or sym :null)
+                    :scope ,(or (plist-get target :scope) "line")
+                    :question ,(or question :null)
+                    :prompt ,prompt
+                    :code ,(or (plist-get target :code) "")))
+           (dispatch (neon--dispatch-event event))
+           (status (car dispatch))
+           (target-sess (cdr dispatch))
+           (loc-short (if file
+                          (format "%s:%d-%d" (file-name-nondirectory file) sline eline)
+                        buf-name)))
+      (neon--log "%s %s for %s"
+                 (if (eq status 'sent) "Sent" "Queued")
+                 style loc-short)
+      (neon--schedule-pane-redraw)
+      (if (eq status 'sent)
+          (message "◆ Sent %s (%s) directly to %s!"
+                   style loc-short (neon--session-short-name target-sess))
+        (kill-new prompt)
+        (if target-sess
+            (message "◆ Copied %s prompt (%s) — %s is idle (arm listener for zero copy-paste)"
+                     style loc-short (neon--session-short-name target-sess))
+          (message "◆ Copied Neon %s prompt (%s) — paste into Neon / Claude Code"
+                   style loc-short))))))
 
 (defun neon-explain-inline ()
   "Queue an inline-annotation explanation (`emacs_annotate') for selection/defun at point."
@@ -1268,9 +1475,21 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
                          (when (and pos (not (use-region-p))) (goto-char pos))
                          (neon-review-add-comment))
                       :help "Open the multiline review comment composer at this line")))
-      (define-key-after menu [neon-sep] '(menu-item "--"))
-      (define-key-after menu [neon-explain-submenu]
-        `(menu-item "◆ Explain with Neon" ,sub))))
+      (let ((target (neon--resolve-target-session)))
+        (when neon--sessions
+          (define-key-after sub [neon-target-sep] '(menu-item "--"))
+          (define-key-after sub [neon-target-pick]
+            `(menu-item ,(format "Switch Target Agent… (%d live)" (length neon--sessions))
+                        neon-select-target-session
+                        :help "Choose which Neon / Claude Code terminal receives Emacs actions")))
+        (define-key-after menu [neon-sep] '(menu-item "--"))
+        (define-key-after menu [neon-explain-submenu]
+          `(menu-item ,(if target
+                           (format "◆ Explain with Neon (%s %s)"
+                                   (if (plist-get target :listening) "●" "○")
+                                   (neon--session-short-name target))
+                         "◆ Explain with Neon")
+                      ,sub)))))
   menu)
 
 (add-hook 'context-menu-functions #'neon-context-menu 60)
@@ -1281,6 +1500,7 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
   "Neon (Antigravity) Emacs control."
   [["Neon"
     ("r" "Code review…" neon-review-menu)
+    ("t" "Target agent…" neon-select-target-session)
     ("b" "Switch *neon:* buffer" neon-switch-buffer)
     ("n" "Next tour stop" neon-walkthrough-next :if (lambda () neon--walkthrough))
     ("p" "Previous tour stop" neon-walkthrough-prev :if (lambda () neon--walkthrough))

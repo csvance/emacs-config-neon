@@ -91,7 +91,7 @@ install_skills_into() {
   done
 }
 
-chmod +x "${SERVER_SCRIPT}"
+chmod +x "${SERVER_SCRIPT}" "${EMACS_DIR}/bin/emacs-watch-events.py"
 
 if [ "${INSTALL_NEON}" -eq 1 ]; then
   echo "Configuring Neon (Antigravity)..."
@@ -155,6 +155,8 @@ server_script, claude_json, settings_json, allow_all_flag = sys.argv[1:5]
 allow_all = allow_all_flag == "1"
 
 SAFE_UI_TOOLS = [
+    "mcp__emacs__emacs_register_session",
+    "mcp__emacs__emacs_wait_event",
     "mcp__emacs__emacs_state",
     "mcp__emacs__emacs_read_buffer",
     "mcp__emacs__emacs_diagnostics",

@@ -24,6 +24,7 @@ Emacs runs `(server-start)` automatically so Neon can inspect buffers, read JETL
 | Key | Action |
 |---|---|
 | `F2 r` / `C-c r` | **Code review menu**: overview diagram, commit diff/diagram/walkthrough, comment, approve, submit |
+| `F2 t` | **Switch target agent** (choose which Neon / Claude Code terminal receives Emacs actions) |
 | `F2 e` / `d` / `E` / `w` / `?` | **Explain at point** (also via **Right-Click → ◆ Explain with Neon ▸**): inline cards, diagram, both, walkthrough, or ask |
 | `F2 b` | Switch to a `*neon: ...*` buffer (diagrams, reports) |
 | `F2 n` / `M-]` | Next stop in Neon's guided walkthrough |
@@ -31,7 +32,7 @@ Emacs runs `(server-start)` automatically so Neon can inspect buffers, read JETL
 | `F2 c` | Clear Neon line highlights, header banners, and walkthrough |
 | `F2 1` / `2` / `3` | Layout: Single / Code + Magit / Code + Julia REPL |
 | `F2 l` | View `*neon-log*` activity log |
-| Sidebar `*neon*` pane | Click or press `RET` on any review commit, walkthrough stop, or `*neon:*` buffer |
+| Sidebar `*neon*` pane | Click or press `RET` on any **Agent** (`●` listening / `○` idle), review commit, walkthrough stop, or `*neon:*` buffer |
 
 Inside `*neon-review*`: `RET` inspect commit (per-commit diagram + syntax-highlighted inline diff), `n`/`p` next/prev commit, `d` Magit diff, `m` commit diagram, `w` walkthrough, `c` add comment, `a` approve commit, `x` request changes, `A` approve all, `S` submit feedback.
 

@@ -54,9 +54,15 @@ diffs, inline annotation cards, and a tight sign-off / revision loop.
        key invariants, tradeoffs, or non-obvious decisions.
      - For trivial single-file doc/config commits: omit `diagram` and provide
        just `summary`, `files`, and optional `stops`.
-4. **Launch in Emacs**:
-   - Call `emacs_start_review` with `title`, `repo`, `base`,
-     `overview_diagram`, `overview_links`, `commits`, and `raise: true`.
+4. **Launch in Emacs & Arm Zero-Copy-Paste Listener**:
+   - Call `emacs_register_session(label="<short review title>", repo="<repo>")`
+     if not already named, then call `emacs_start_review` with `title`, `repo`,
+     `base`, `overview_diagram`, `overview_links`, `commits`, and `raise: true`.
+     (`emacs_start_review` automatically records this session as the review's
+     owner so pressing `S` routes back here even with multiple terminals open.)
+   - Arm the background event watcher (`watch_cmd` from `emacs_register_session`,
+     or `emacs_wait_event`) so pressing `S` in Emacs wakes this session directly
+     with zero copy-paste.
    - Tell the user the commit stack is ready in `*neon-review*` (and mirrored in
      the `*neon*` sidebar pane) and remind them of the review keys:
      - `RET` — inspect commit side-by-side (per-commit diagram + syntax-highlighted inline commit diff)

@@ -8,31 +8,224 @@ over stdio.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 SERVER_INFO = {
     "name": "emacs-neon",
-    "version": "0.3.0",
+    "version": "0.4.0",
 }
 
 PROTOCOL_VERSION = "2025-03-26"
 
 SERVER_INSTRUCTIONS = (
     "Live control bridge to the user's running Emacs session (Neon config). "
-    "Use emacs_state and emacs_diagnostics to inspect what the user is looking at "
-    "and see live Flymake/Eglot diagnostics; emacs_show_file, emacs_annotate, "
-    "emacs_start_walkthrough, emacs_show_diagram, emacs_show_buffer, and "
-    "emacs_show_magit to guide the user visually in Emacs; emacs_start_review, "
-    "emacs_review_feedback, and emacs_resolve_review_comments for interactive "
-    "commit-by-commit code reviews; emacs_julia_eval and emacs_run_compile to "
-    "interact with the shared REPL and compilation buffers; and emacs_eval for "
-    "arbitrary Emacs Lisp control."
+    "Call emacs_register_session early with a concise 2-5 word topic label so "
+    "the user can identify and target this terminal session in Emacs's *neon* "
+    "sidebar when multiple Neon/Claude sessions are open. Use emacs_wait_event "
+    "(or run the watch_cmd returned by emacs_register_session in the background) "
+    "to receive right-click Explain requests and Code Review submissions from "
+    "Emacs without copy/paste. Use emacs_state and emacs_diagnostics to inspect "
+    "the editor; emacs_show_file, emacs_annotate, emacs_start_walkthrough, "
+    "emacs_show_diagram, emacs_show_buffer, and emacs_show_magit to guide the "
+    "user visually; emacs_start_review, emacs_review_feedback, and "
+    "emacs_resolve_review_comments for commit-by-commit code reviews; "
+    "emacs_julia_eval and emacs_run_compile for REPL/tests; and emacs_eval for "
+    "arbitrary Elisp."
 )
+
+SESSION_DIR = f"/tmp/neon-emacs-{os.getuid()}"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+WATCH_SCRIPT = os.path.join(SCRIPT_DIR, "emacs-watch-events.py")
+
+SESSION_STATE: dict[str, Any] = {
+    "session_id": f"agent-{os.getpid()}",
+    "client": "Agent",
+    "pid": os.getpid(),
+    "ppid": os.getppid(),
+    "cwd": os.getcwd(),
+    "repo": os.path.basename(os.getcwd()) or "workspace",
+    "branch": None,
+    "tty": None,
+    "label": None,
+    "listening": False,
+    "started_at": time.time(),
+    "updated_at": time.time(),
+}
+_SESSION_REGISTERED = False
+
+
+def _detect_git_info(cwd: str) -> tuple[str, str | None]:
+    repo = os.path.basename(cwd.rstrip(os.sep)) or "workspace"
+    branch: str | None = None
+    try:
+        top = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            repo = os.path.basename(top.stdout.strip())
+        br = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if br.returncode == 0 and br.stdout.strip():
+            branch = br.stdout.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return repo, branch
+
+
+def _detect_ancestor_tty() -> str | None:
+    """Walk ancestor PIDs to find the controlling terminal name (e.g. pts/4)."""
+    pid = os.getppid()
+    for _ in range(8):
+        if pid <= 1:
+            break
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "ppid=,tty=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=1,
+                check=False,
+            )
+            parts = proc.stdout.strip().split()
+            if len(parts) >= 2:
+                ppid = int(parts[0])
+                tty = parts[1]
+                if tty not in ("?", "??", "-"):
+                    return tty
+                pid = ppid
+                continue
+        except Exception:  # noqa: BLE001
+            break
+        break
+    return None
+
+
+def _session_file(session_id: str | None = None) -> str:
+    sid = session_id or SESSION_STATE["session_id"]
+    return os.path.join(SESSION_DIR, f"{sid}.json")
+
+
+def _inbox_file(session_id: str | None = None) -> str:
+    sid = session_id or SESSION_STATE["session_id"]
+    return os.path.join(SESSION_DIR, f"{sid}.inbox.jsonl")
+
+
+def _ensure_session_dir() -> None:
+    os.makedirs(SESSION_DIR, mode=0o700, exist_ok=True)
+
+
+def _write_session_state(notify_emacs: bool = True) -> None:
+    try:
+        _ensure_session_dir()
+        SESSION_STATE["updated_at"] = time.time()
+        dst = _session_file()
+        fd, tmp = tempfile.mkstemp(dir=SESSION_DIR, prefix=".sess-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(SESSION_STATE, f, separators=(",", ":"))
+                f.write("\n")
+            os.replace(tmp, dst)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        if notify_emacs:
+            run_emacsclient("(when (fboundp 'neon--refresh-sessions) (neon--refresh-sessions))", timeout=2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cleanup_session() -> None:
+    if not _SESSION_REGISTERED:
+        return
+    for path in (_session_file(), _inbox_file()):
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+    try:
+        run_emacsclient("(when (fboundp 'neon--refresh-sessions) (neon--refresh-sessions))", timeout=1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _init_session(client_info: dict[str, Any] | None) -> None:
+    global _SESSION_REGISTERED
+    raw_name = str((client_info or {}).get("name") or "").strip()
+    lower = raw_name.lower()
+    if "claude" in lower:
+        client, slug = "Claude", "claude"
+    elif any(tok in lower for tok in ("antigravity", "gemini", "neon", "agy")):
+        client, slug = "Neon", "neon"
+    elif raw_name:
+        client = raw_name
+        slug = "".join(ch if ch.isalnum() else "-" for ch in lower).strip("-") or "agent"
+    else:
+        client, slug = "Agent", "agent"
+
+    cwd = os.getcwd()
+    repo, branch = _detect_git_info(cwd)
+    SESSION_STATE.update(
+        {
+            "session_id": f"{slug}-{os.getpid()}",
+            "client": client,
+            "cwd": cwd,
+            "repo": repo,
+            "branch": branch,
+            "tty": _detect_ancestor_tty(),
+            "listening": False,
+        }
+    )
+    _SESSION_REGISTERED = True
+    _write_session_state(notify_emacs=True)
+
+
+def _pop_inbox_event(session_id: str | None = None) -> dict[str, Any] | None:
+    """Atomically pop the oldest JSON event from this session's inbox, or None."""
+    path = _inbox_file(session_id)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r+", encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+            if not lines:
+                return None
+            first = lines[0]
+            rest = lines[1:]
+            f.seek(0)
+            f.truncate()
+            if rest:
+                f.write("\n".join(rest) + "\n")
+            f.flush()
+        return json.loads(first)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+atexit.register(_cleanup_session)
+for _sig in (signal.SIGTERM, signal.SIGHUP):
+    try:
+        signal.signal(_sig, lambda *_: sys.exit(0))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def elisp_str(value: str | None) -> str:
@@ -137,6 +330,54 @@ def run_emacsclient(elisp_expr: str, timeout: int = 20) -> tuple[bool, str]:
 
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "emacs_register_session",
+        "description": (
+            "Set a short human-readable topic label (2-5 words) and optional repo path "
+            "for this MCP client session in Emacs's *neon* sidebar so the user can tell "
+            "multiple Neon/Claude terminals apart and route right-click Explain or Code "
+            "Review actions directly to this session. Also returns `watch_cmd` for "
+            "background reactive listening."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {
+                    "type": "string",
+                    "description": "Concise 2-5 word topic describing this conversation (e.g. 'MPI comm lowering').",
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional workspace/repo path if different from server cwd.",
+                },
+            },
+            "required": ["label"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_wait_event",
+        "description": (
+            "Mark this session as actively listening (green dot in Emacs *neon* sidebar) "
+            "and wait for the next event routed to this session from Emacs (such as a "
+            "right-click Explain request or a Code Review submission). Returns immediately "
+            "when an event arrives, or returns {timed_out: true} after `timeout` seconds."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout": {
+                    "type": "integer",
+                    "description": "Max seconds to wait before returning timed_out=true (default 55, max 600).",
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional 2-5 word topic label to update while listening.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "emacs_state",
         "description": (
@@ -679,6 +920,64 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    if name == "emacs_register_session":
+        label = str(args["label"]).strip()
+        SESSION_STATE["label"] = label
+        if args.get("repo"):
+            cwd = os.path.abspath(os.path.expanduser(str(args["repo"])))
+            SESSION_STATE["cwd"] = cwd
+            repo, branch = _detect_git_info(cwd)
+            SESSION_STATE["repo"] = repo
+            SESSION_STATE["branch"] = branch
+        _write_session_state(notify_emacs=True)
+        return True, json.dumps(
+            {
+                "ok": True,
+                "session_id": SESSION_STATE["session_id"],
+                "client": SESSION_STATE["client"],
+                "repo": SESSION_STATE["repo"],
+                "branch": SESSION_STATE["branch"],
+                "tty": SESSION_STATE["tty"],
+                "label": SESSION_STATE["label"],
+                "watch_cmd": f"python3 -u {WATCH_SCRIPT} --session {SESSION_STATE['session_id']}",
+            }
+        )
+    if name == "emacs_wait_event":
+        if args.get("label"):
+            SESSION_STATE["label"] = str(args["label"]).strip()
+        timeout = max(1, min(600, int(args.get("timeout", 55))))
+        SESSION_STATE["listening"] = True
+        _write_session_state(notify_emacs=True)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                ev = _pop_inbox_event()
+                if ev is not None:
+                    return True, json.dumps({"ok": True, "timed_out": False, "event": ev})
+                if time.monotonic() >= deadline:
+                    return True, json.dumps(
+                        {
+                            "ok": True,
+                            "timed_out": True,
+                            "session_id": SESSION_STATE["session_id"],
+                        }
+                    )
+                time.sleep(0.2)
+        finally:
+            SESSION_STATE["listening"] = False
+            _write_session_state(notify_emacs=True)
+
+    # Auto-populate session label from visual titles if none was explicitly set yet
+    if not SESSION_STATE.get("label") and name in (
+        "emacs_start_review",
+        "emacs_show_diagram",
+        "emacs_start_walkthrough",
+    ):
+        title = str(args.get("title") or "").strip()
+        if title:
+            SESSION_STATE["label"] = title[:40]
+            _write_session_state(notify_emacs=True)
+
     if name == "emacs_state":
         expr = "(neon-bridge-state)"
     elif name == "emacs_read_buffer":
@@ -730,6 +1029,7 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         )
     elif name == "emacs_start_review":
         payload = {k: v for k, v in args.items() if k != "raise"}
+        payload["owner_session_id"] = SESSION_STATE["session_id"]
         payload_json = json.dumps(payload)
         expr = (
             f"(progn (require 'neon-review) "
@@ -785,6 +1085,7 @@ def handle_message(msg: dict[str, Any]) -> None:
 
     if method == "initialize":
         client_version = params.get("protocolVersion") or PROTOCOL_VERSION
+        _init_session(params.get("clientInfo"))
         send(
             {
                 "jsonrpc": "2.0",
