@@ -164,6 +164,9 @@ SAFE_UI_TOOLS = [
     "mcp__emacs__emacs_show_diagram",
     "mcp__emacs__emacs_annotate",
     "mcp__emacs__emacs_start_walkthrough",
+    "mcp__emacs__emacs_start_review",
+    "mcp__emacs__emacs_review_feedback",
+    "mcp__emacs__emacs_resolve_review_comments",
     "mcp__emacs__emacs_layout",
 ]
 

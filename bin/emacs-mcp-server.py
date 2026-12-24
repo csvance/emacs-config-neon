@@ -17,7 +17,7 @@ from typing import Any
 
 SERVER_INFO = {
     "name": "emacs-neon",
-    "version": "0.2.0",
+    "version": "0.3.0",
 }
 
 PROTOCOL_VERSION = "2025-03-26"
@@ -27,9 +27,11 @@ SERVER_INSTRUCTIONS = (
     "Use emacs_state and emacs_diagnostics to inspect what the user is looking at "
     "and see live Flymake/Eglot diagnostics; emacs_show_file, emacs_annotate, "
     "emacs_start_walkthrough, emacs_show_diagram, emacs_show_buffer, and "
-    "emacs_show_magit to guide the user visually in Emacs; emacs_julia_eval and "
-    "emacs_run_compile to interact with the shared REPL and compilation buffers; "
-    "and emacs_eval for arbitrary Emacs Lisp control."
+    "emacs_show_magit to guide the user visually in Emacs; emacs_start_review, "
+    "emacs_review_feedback, and emacs_resolve_review_comments for interactive "
+    "commit-by-commit code reviews; emacs_julia_eval and emacs_run_compile to "
+    "interact with the shared REPL and compilation buffers; and emacs_eval for "
+    "arbitrary Emacs Lisp control."
 )
 
 
@@ -431,6 +433,170 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "emacs_start_review",
+        "description": (
+            "Launch or update an interactive commit-by-commit code review session in Emacs "
+            "(*neon-review* + sidebar checklist). Displays a global clickable architecture "
+            "diagram, an interactive commit stack with per-commit diagrams, Magit diffs, "
+            "and walkthrough stops, and lets the user leave inline comments and approve or "
+            "request changes per commit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Title of the changeset under review."},
+                "repo": {
+                    "type": "string",
+                    "description": "Repository root directory (defaults to active Emacs project).",
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Base git ref or commit SHA (e.g. 'main' or '7e78e76').",
+                },
+                "overview_diagram": {
+                    "type": "string",
+                    "description": "Global Catppuccin Unicode architecture diagram of the full changeset.",
+                },
+                "overview_links": {
+                    "type": "array",
+                    "description": "Clickable links for overview_diagram ({match, file, line, color}).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "match": {"type": "string"},
+                            "file": {"type": "string"},
+                            "line": {"type": "integer"},
+                            "color": {"type": "string"},
+                        },
+                        "required": ["match"],
+                    },
+                },
+                "commits": {
+                    "type": "array",
+                    "description": "Ordered list of logical commits in the review stack.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "sha": {"type": "string", "description": "Commit SHA (full or short)."},
+                            "subject": {"type": "string", "description": "Commit subject line."},
+                            "summary": {
+                                "type": "string",
+                                "description": "1-2 sentence explanation of why this commit exists.",
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Files modified by this commit.",
+                            },
+                            "diagram": {
+                                "type": "string",
+                                "description": "Optional per-commit Unicode architecture diagram.",
+                            },
+                            "links": {
+                                "type": "array",
+                                "description": "Clickable links for the per-commit diagram.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "match": {"type": "string"},
+                                        "file": {"type": "string"},
+                                        "line": {"type": "integer"},
+                                        "color": {"type": "string"},
+                                    },
+                                    "required": ["match"],
+                                },
+                            },
+                            "stops": {
+                                "type": "array",
+                                "description": "Optional walkthrough stops (with optional inline annotations) for this commit.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "file": {"type": "string"},
+                                        "line": {"type": "integer"},
+                                        "end_line": {"type": "integer"},
+                                        "title": {"type": "string"},
+                                        "note": {"type": "string"},
+                                        "annotations": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "line": {"type": "integer"},
+                                                    "end_line": {"type": "integer"},
+                                                    "title": {"type": "string"},
+                                                    "body": {"type": "string"},
+                                                    "style": {
+                                                        "type": "string",
+                                                        "enum": ["card", "pill", "inline"],
+                                                    },
+                                                    "color": {"type": "string"},
+                                                },
+                                                "required": ["line", "title"],
+                                            },
+                                        },
+                                    },
+                                    "required": ["file", "line", "note"],
+                                },
+                            },
+                        },
+                        "required": ["sha", "subject"],
+                    },
+                },
+                "preserve_approvals": {
+                    "type": "boolean",
+                    "description": "Preserve prior commit approvals and comments when refreshing (default: true).",
+                },
+                "raise": {"type": "boolean", "description": "Raise the Emacs window."},
+            },
+            "required": ["title", "commits"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_review_feedback",
+        "description": (
+            "Read the user's current code review state from Emacs: overall verdict, "
+            "per-commit statuses (approved / changes_requested / pending), verdict notes, "
+            "and all inline file:line review comments with code snippets."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_resolved": {
+                    "type": "boolean",
+                    "description": "Include already-resolved comments in addition to open ones (default: false).",
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_resolve_review_comments",
+        "description": (
+            "Mark specific reviewer inline comments in Emacs as resolved after addressing "
+            "them, turning their inline cards into green resolved pills."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "comment_ids": {
+                    "oneOf": [
+                        {"type": "string", "enum": ["all"]},
+                        {"type": "array", "items": {"type": "integer"}},
+                    ],
+                    "description": "Array of integer comment IDs to resolve, or 'all'.",
+                },
+                "resolution_note": {
+                    "type": "string",
+                    "description": "Optional short note shown on the resolved pill.",
+                },
+            },
+            "required": ["comment_ids"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "emacs_layout",
         "description": "Switch the Emacs editing window layout.",
         "inputSchema": {
@@ -561,6 +727,27 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         expr = (
             f"(neon-bridge-start-walkthrough {elisp_str(args['title'])} "
             f"{elisp_str(stops_json)} {elisp_bool(args.get('raise', False))})"
+        )
+    elif name == "emacs_start_review":
+        payload = {k: v for k, v in args.items() if k != "raise"}
+        payload_json = json.dumps(payload)
+        expr = (
+            f"(progn (require 'neon-review) "
+            f"(neon-bridge-start-review {elisp_str(payload_json)} "
+            f"{elisp_bool(args.get('raise', False))}))"
+        )
+    elif name == "emacs_review_feedback":
+        expr = (
+            f"(progn (require 'neon-review) "
+            f"(neon-bridge-review-feedback {elisp_bool(args.get('include_resolved', False))}))"
+        )
+    elif name == "emacs_resolve_review_comments":
+        cids = args["comment_ids"]
+        ids_arg = "all" if cids == "all" else json.dumps(cids)
+        expr = (
+            f"(progn (require 'neon-review) "
+            f"(neon-bridge-resolve-review-comments {elisp_str(ids_arg)} "
+            f"{elisp_str(args.get('resolution_note'))}))"
         )
     elif name == "emacs_layout":
         expr = (
