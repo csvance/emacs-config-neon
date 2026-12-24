@@ -678,8 +678,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Launch or update an interactive commit-by-commit code review session in Emacs "
             "(*neon-review* + sidebar checklist). Displays a global clickable architecture "
-            "diagram, an interactive commit stack with per-commit diagrams, Magit diffs, "
-            "and walkthrough stops, and lets the user leave inline comments and approve or "
+            "diagram and dedicated glossary for the entire changeset, plus an interactive "
+            "commit stack with concise per-commit summaries, syntax-highlighted inline diffs, "
+            "and walkthrough stops, letting the user leave inline comments and approve or "
             "request changes per commit."
         ),
         "inputSchema": {
@@ -712,6 +713,21 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["match"],
                     },
                 },
+                "glossary": {
+                    "type": "array",
+                    "description": (
+                        "Dedicated glossary defining any new, domain-specific, or commit-local "
+                        "terms upfront in plain, precise language."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "term": {"type": "string"},
+                            "definition": {"type": "string"},
+                        },
+                        "required": ["term", "definition"],
+                    },
+                },
                 "commits": {
                     "type": "array",
                     "description": "Ordered list of logical commits in the review stack.",
@@ -722,7 +738,22 @@ TOOLS: list[dict[str, Any]] = [
                             "subject": {"type": "string", "description": "Commit subject line."},
                             "summary": {
                                 "type": "string",
-                                "description": "1-2 sentence explanation of why this commit exists.",
+                                "description": (
+                                    "Brief, precise plain-English summary of what this commit "
+                                    "changes and why (avoid undefined commit-local jargon)."
+                                ),
+                            },
+                            "glossary": {
+                                "type": "array",
+                                "description": "Optional commit-specific glossary entries ({term, definition}).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "term": {"type": "string"},
+                                        "definition": {"type": "string"},
+                                    },
+                                    "required": ["term", "definition"],
+                                },
                             },
                             "files": {
                                 "type": "array",

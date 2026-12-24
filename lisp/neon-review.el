@@ -277,14 +277,16 @@
                                       :array-type 'array
                                       :null-object nil
                                       :false-object nil)))
-      ;; Convert :comments and :overview_links back to lists for easy mutation.
+      ;; Convert :comments, :glossary, and :overview_links back to lists for easy mutation.
       (plist-put parsed :comments (append (plist-get parsed :comments) nil))
       (plist-put parsed :overview_links (append (plist-get parsed :overview_links) nil))
+      (plist-put parsed :glossary (append (plist-get parsed :glossary) nil))
       (let ((commits (plist-get parsed :commits)))
         (dotimes (i (length commits))
           (let ((c (aref commits i)))
             (plist-put c :files (append (plist-get c :files) nil))
-            (plist-put c :links (append (plist-get c :links) nil)))))
+            (plist-put c :links (append (plist-get c :links) nil))
+            (plist-put c :glossary (append (plist-get c :glossary) nil)))))
       (setq neon-review--session parsed)
       (neon-review--refresh-all-comment-overlays)
       (neon-review-show-overview)
@@ -494,6 +496,27 @@ When DRAFTING is non-nil, render as a live preview badge while editing."
                       (put-text-property beg mend 'face `(:foreground ,hex :weight bold)))))))))
         (goto-char (point-max))))))
 
+(defun neon-review--insert-glossary (entries &optional width)
+  "Insert a formatted Glossary section for ENTRIES (`:term' / `:definition')."
+  (when (and entries (> (length entries) 0))
+    (let ((w (or width 74)))
+      (insert (propertize "Glossary\n" 'face 'neon-review-heading-face))
+      (insert (propertize (make-string w ?─) 'face 'neon-review-muted-face) "\n")
+      (dolist (item entries)
+        (let* ((term (or (plist-get item :term) ""))
+               (def (or (plist-get item :definition) ""))
+               (lines (neon-review--wrap-multiline def (max 36 (- w (length term) 6)))))
+          (insert "  "
+                  (propertize term 'face '(:foreground "#f9e2af" :weight bold))
+                  (propertize " — " 'face 'neon-review-muted-face)
+                  (propertize (or (car lines) "") 'face '(:foreground "#cdd6f4"))
+                  "\n")
+          (dolist (cont (cdr lines))
+            (insert (make-string (+ 5 (length term)) ?\s)
+                    (propertize cont 'face '(:foreground "#cdd6f4"))
+                    "\n"))))
+      (insert "\n"))))
+
 ;;;; Overview Buffer (`*neon-review*')
 
 (defvar-keymap neon-review-mode-map
@@ -542,6 +565,7 @@ When DRAFTING is non-nil, render as a live preview badge while editing."
                  (submitted (plist-get neon-review--session :submitted))
                  (diagram (plist-get neon-review--session :overview_diagram))
                  (links (plist-get neon-review--session :overview_links))
+                 (glossary (plist-get neon-review--session :glossary))
                  (commits (neon-review--commits))
                  (cur-idx (or (plist-get neon-review--session :index) 0))
                  (comments (plist-get neon-review--session :comments)))
@@ -567,6 +591,9 @@ When DRAFTING is non-nil, render as a live preview badge while editing."
             (when (and diagram (not (string-empty-p diagram)))
               (neon-review--insert-clickable-diagram diagram links)
               (insert "\n"))
+
+            ;; Dedicated Glossary
+            (neon-review--insert-glossary glossary 78)
 
             ;; Commit Stack
             (insert (propertize "Commit Stack\n" 'face 'neon-review-heading-face))
@@ -1091,6 +1118,10 @@ syntax-highlighted revision buffer."
           (insert "\n")
           (dolist (l (neon-review--wrap-multiline summary 74))
             (insert (propertize (concat l "\n") 'face '(:foreground "#cdd6f4")))))
+        (let ((c-glossary (plist-get commit :glossary)))
+          (when (and c-glossary (> (length c-glossary) 0))
+            (insert "\n")
+            (neon-review--insert-glossary c-glossary 74)))
         (insert "\n" (propertize "Changed Files" 'face 'neon-review-heading-face) "\n")
         (insert (propertize (make-string 74 ?─) 'face 'neon-review-muted-face) "\n")
         (dolist (rel files)
@@ -1168,15 +1199,9 @@ syntax-highlighted revision buffer."
     (plist-put neon-review--session :index idx)
     (neon-review--save)
     (neon-review-redraw)
-    ;; Left pane: per-commit diagram if present, else per-commit summary & file map
+    ;; Left pane: crisp per-commit briefing (summary, glossary, clickable files & stops)
     (neon-layout-single)
-    (if (and diag (not (string-empty-p diag)))
-        (neon-bridge-show-diagram
-         (format "Commit %d/%d — %s" (1+ idx) (length commits) (truncate-string-to-width subj 42 nil nil "…"))
-         diag
-         (when links (neon--json (neon-review--json-normalize links)))
-         nil)
-      (neon-review--show-commit-summary idx (length commits) commit repo))
+    (neon-review--show-commit-summary idx (length commits) commit repo)
     ;; Right pane: syntax-highlighted source file with inline commit diff overlays
     (let* ((left-win (neon--editing-window))
            (right-win (or (let ((w (window-in-direction 'right left-win)))
@@ -1793,6 +1818,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
          (owner-sid (plist-get data :owner_session_id))
          (overview-diagram (plist-get data :overview_diagram))
          (overview-links (append (plist-get data :overview_links) nil))
+         (glossary (append (plist-get data :glossary) nil))
          (raw-commits (plist-get data :commits))
          (preserve (if (plist-member data :preserve_approvals)
                        (plist-get data :preserve_approvals)
@@ -1826,6 +1852,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
                         :short_sha (neon-review--short-sha sha)
                         :subject subj
                         :summary (plist-get c :summary)
+                        :glossary (append (plist-get c :glossary) nil)
                         :files (append (plist-get c :files) nil)
                         :diagram (plist-get c :diagram)
                         :links (append (plist-get c :links) nil)
@@ -1840,6 +1867,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
                     :owner_session_id (or owner-sid (and preserve prev (plist-get prev :owner_session_id)))
                     :overview_diagram overview-diagram
                     :overview_links overview-links
+                    :glossary glossary
                     :commits commits
                     :index (if (and preserve prev (< (or (plist-get prev :index) 0) (length commits)))
                                (plist-get prev :index)

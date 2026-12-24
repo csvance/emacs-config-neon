@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: "Run an interactive, commit-by-commit code review workflow in Emacs (`emacs_start_review`, `emacs_review_feedback`, `emacs_resolve_review_comments`). Breaks uncommitted or monolithic changes into clean logical commits, generates global and per-commit clickable architecture diagrams (change anatomy), guides the user through diffs and annotated walkthroughs, and processes their sign-offs or inline revision feedback. Use when the user asks to review changes, prepare a PR/changeset, split commits for review, or address Emacs review feedback."
+description: "Run an interactive, commit-by-commit code review workflow in Emacs (`emacs_start_review`, `emacs_review_feedback`, `emacs_resolve_review_comments`). Breaks uncommitted or monolithic changes into clean logical commits, generates a global clickable architecture diagram and dedicated glossary for the changeset, provides brief jargon-free per-commit summaries alongside syntax-highlighted inline diffs, and processes sign-offs or inline revision feedback. Use when the user asks to review changes, prepare a PR/changeset, split commits for review, or address Emacs review feedback."
 ---
 
 # Interactive Code Review Workflow in Emacs
@@ -31,29 +31,29 @@ diffs, inline annotation cards, and a tight sign-off / revision loop.
    - If the branch already has a clean commit stack (`<base>..HEAD`) and a
      clean working tree, keep the commits as-is and move directly to Phase 2.
 
-## Phase 2 — Build Global & Per-Commit Change Anatomy
+## Phase 2 — Build Global Change Anatomy, Glossary & Per-Commit Briefings
 
-1. **Ground every diagram node in exact `file:line` targets**:
-   - Locate exact 1-based line numbers for every function, struct, handler, or
-     config block referenced in your diagrams and walkthrough stops. Never
-     fabricate line numbers.
-2. **Global Overview Diagram**:
-   - Draw a crisp, ~75–85 column Unicode architecture diagram showing how the
-     entire changeset fits together across layers/subsystems.
-   - Wire key symbols in `overview_links` (`{match, file, line, color}`) using
-     Catppuccin accent roles (`peach`/`green` banners, `blue` entrypoints,
-     `yellow` state/data, `teal`/`lavender` helpers, `mauve` skills/scripts).
-3. **Per-Commit Anatomy**:
+1. **Ground every link and location in exact `file:line` targets**:
+   - Locate exact 1-based line numbers for every symbol referenced in the
+     global overview diagram and walkthrough stops. Never fabricate line numbers.
+2. **Global Overview Diagram + Dedicated Glossary**:
+   - Draw one crisp, ~75–85 column Unicode architecture diagram showing how the
+     **entire changeset** fits together across layers/subsystems, with clickable
+     `overview_links` (`{match, file, line, color}`).
+   - Provide a dedicated **`glossary`** (`[{term, definition}]`) defining any
+     new types, passes, helper concepts, or commit-local terminology upfront in
+     plain, precise language so the reviewer never hits undefined jargon.
+3. **Per-Commit Briefings (concise text, no per-commit diagrams)**:
    - For every commit in `<base>..HEAD` (oldest to newest), provide:
-     - `sha`, `subject`, a crisp 1–2 sentence `summary` explaining *why* this
-       commit exists, and `files`.
-     - For non-trivial commits (logic, architecture, multi-function or
-       multi-file wiring): include a focused **per-commit clickable diagram**
-       (`diagram` + `links`, 5–10 nodes) AND 2–5 **walkthrough `stops`** with
-       concise inline `annotations` (`card` / `pill` / `inline`) highlighting
-       key invariants, tradeoffs, or non-obvious decisions.
-     - For trivial single-file doc/config commits: omit `diagram` and provide
-       just `summary`, `files`, and optional `stops`.
+     - `sha`, `subject`, and `files`.
+     - `summary`: a **brief, precise, easy-to-read** explanation of what the
+       commit changes and why. Get straight to the point and avoid relying on
+       terminology local to the commit (define any new terms in `glossary`).
+     - Optional commit-specific `glossary` entries (`[{term, definition}]`) for
+       terms introduced in that commit.
+     - Optional `stops` (2–4 key locations with brief notes/annotations) for
+       non-trivial commits. Do **not** generate per-commit architecture diagrams
+       unless the user explicitly asks for one.
 4. **Launch in Emacs & Arm Zero-Copy-Paste Listener**:
    - Call `emacs_register_session(label="<short review title>", repo="<repo>")`
      if not already named, then call `emacs_start_review` with `title`, `repo`,
