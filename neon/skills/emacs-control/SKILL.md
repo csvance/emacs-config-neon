@@ -37,6 +37,11 @@ workspace with the user — not just a text editor on disk.
      `emacs_show_diagram` to display a zero-image, Catppuccin-colored Unicode
      diagram where nodes are clickable buttons (`mouse-1` or `TAB`/`RET`) that
      jump straight to `file:line` in an adjacent window.
+   - For full commit-by-commit code reviews (splitting commits, global +
+     per-commit change anatomy diagrams, inline reviewer comments, and
+     approve/request-changes sign-off), use the `code-review` skill with
+     `emacs_start_review`, `emacs_review_feedback`, and
+     `emacs_resolve_review_comments`.
 
 3. **Share the live Julia session**:
    - Use `emacs_julia_eval` to run interactive snippets in the user's warm

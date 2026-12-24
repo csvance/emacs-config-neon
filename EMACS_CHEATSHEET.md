@@ -23,13 +23,18 @@ Emacs runs `(server-start)` automatically so Neon can inspect buffers, read JETL
 
 | Key | Action |
 |---|---|
+| `F2 r` / `C-c r` | **Code review menu**: overview diagram, commit diff/diagram/walkthrough, comment, approve, submit |
 | `F2 b` | Switch to a `*neon: ...*` buffer (diagrams, reports) |
 | `F2 n` / `M-]` | Next stop in Neon's guided walkthrough |
 | `F2 p` / `M-[` | Previous stop in Neon's guided walkthrough |
 | `F2 c` | Clear Neon line highlights, header banners, and walkthrough |
 | `F2 1` / `2` / `3` | Layout: Single / Code + Magit / Code + Julia REPL |
 | `F2 l` | View `*neon-log*` activity log |
-| Sidebar `*neon*` pane | Click or press `RET` on any walkthrough stop or `*neon:*` buffer |
+| Sidebar `*neon*` pane | Click or press `RET` on any review commit, walkthrough stop, or `*neon:*` buffer |
+
+Inside `*neon-review*`: `RET` inspect commit (per-commit diagram + syntax-highlighted inline diff), `n`/`p` next/prev commit, `d` Magit diff, `m` commit diagram, `w` walkthrough, `c` add comment, `a` approve commit, `x` request changes, `A` approve all, `S` submit feedback.
+
+Inside inline commit diff view (`neon-review-diff-mode`): `n`/`p` next/prev hunk (hops across files), `f`/`b` next/prev file, `c` comment at point/selection, `a` approve & advance, `x` request changes, `d` raw Magit diff, `o` overview, `e` exit to edit.
 
 ## Julia & JETLS (`F3`)
 
