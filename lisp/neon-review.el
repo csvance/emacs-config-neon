@@ -1785,8 +1785,18 @@ Live-updates a Catppuccin badge directly above the code line as you type."
       (kill-new prompt)
       (message "%s  [copied to clipboard]" prompt))))
 
+(defun neon-review--kill-review-buffers ()
+  "Kill all temporary buffers created by the code review workflow."
+  (dolist (buf (buffer-list))
+    (let ((name (buffer-name buf)))
+      (when (or (equal name neon-review--buffer-name)
+                (equal name neon-review--comment-buffer-name)
+                (string-prefix-p "*neon: Commit " name)
+                (string-prefix-p "*review: " name))
+        (kill-buffer buf)))))
+
 (defun neon-review-clear ()
-  "End the active review session and clear all review overlays."
+  "End the active review session, clear overlays, and kill review buffers."
   (interactive)
   (when-let* ((file (neon-review--state-file)))
     (when (file-exists-p file)
@@ -1795,7 +1805,7 @@ Live-updates a Catppuccin badge directly above the code line as you type."
   (neon-review--disable-all-diff-modes)
   (neon-review--clear-comment-overlays)
   (setq neon-review--session nil)
-  (neon-review-redraw)
+  (neon-review--kill-review-buffers)
   (neon--schedule-pane-redraw)
   (message "Cleared active Neon code review"))
 

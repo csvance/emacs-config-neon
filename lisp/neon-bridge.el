@@ -1070,6 +1070,8 @@ Supports one or more top-level Elisp forms."
   "<mouse-1>" #'neon-pane-activate
   "n" #'neon-walkthrough-next
   "p" #'neon-walkthrough-prev
+  "k" #'neon-pane-kill-buffer
+  "d" #'neon-pane-kill-buffer
   "c" #'neon-clear
   "g" #'neon--pane-redraw)
 
@@ -1115,6 +1117,22 @@ Supports one or more top-level Elisp forms."
         (switch-to-buffer buf))
       t))
    (t (user-error "Nothing actionable on this line"))))
+
+(defun neon-pane-kill-buffer ()
+  "Kill the `*neon: ...*' buffer on the current sidebar line."
+  (interactive)
+  (if-let* ((buf (get-text-property (point) 'neon-buffer)))
+      (progn
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (neon--pane-redraw))
+    (user-error "No Neon buffer on this line")))
+
+(defun neon--on-kill-buffer ()
+  "Redraw `*neon*' sidebar if a `*neon:*' buffer is killed."
+  (when (string-prefix-p "*neon:" (buffer-name))
+    (neon--schedule-pane-redraw)))
+
+(add-hook 'kill-buffer-hook #'neon--on-kill-buffer)
 
 (defun neon--pane-buffer ()
   "Return or create the `*neon*' sidebar buffer."
@@ -1198,8 +1216,11 @@ Supports one or more top-level Elisp forms."
                                     'mouse-face 'highlight
                                     'help-echo "Click or RET to jump to this stop")
                         "\n")))))
-        ;; Open *neon: ...* buffers
-        (let ((nbufs (seq-filter (lambda (b) (string-prefix-p "*neon:" (buffer-name b)))
+        ;; Open *neon: ...* buffers (excluding per-commit review panes shown in Review)
+        (let ((nbufs (seq-filter (lambda (b)
+                                   (let ((name (buffer-name b)))
+                                     (and (string-prefix-p "*neon:" name)
+                                          (not (string-prefix-p "*neon: Commit " name)))))
                                  (buffer-list))))
           (when nbufs
             (insert "\n" (propertize "Buffers" 'face 'font-lock-function-name-face) "\n")
@@ -1208,7 +1229,7 @@ Supports one or more top-level Elisp forms."
                 (insert (propertize (concat "  ◆ " short neon--row-fill)
                                     'neon-buffer b
                                     'mouse-face 'highlight
-                                    'help-echo "Click or RET to open buffer")
+                                    'help-echo "Click or RET to open; `k` to close")
                         "\n")))))
         ;; Recent activity
         (when neon--activity
