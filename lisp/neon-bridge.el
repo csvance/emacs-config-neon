@@ -44,6 +44,11 @@
 (declare-function treemacs "treemacs")
 (declare-function treemacs-current-visibility "treemacs")
 (declare-function treemacs-get-local-window "treemacs")
+(declare-function neon-review-insert-sidebar-section "neon-review")
+(declare-function neon-review-show-overview "neon-review")
+(declare-function neon-review-open-commit "neon-review")
+(declare-function neon-review-menu "neon-review")
+(defvar neon-review--session)
 (defvar magit-display-buffer-function)
 
 (defgroup neon nil
@@ -256,7 +261,13 @@
                              `(:title ,(plist-get neon--walkthrough :title)
                                :index ,(plist-get neon--walkthrough :index)
                                :total ,(length (plist-get neon--walkthrough :stops)))
-                           :null)))))))
+                           :null)
+           :review ,(if (and (boundp 'neon-review--session) neon-review--session)
+                        `(:title ,(plist-get neon-review--session :title)
+                          :index ,(plist-get neon-review--session :index)
+                          :total ,(length (plist-get neon-review--session :commits))
+                          :verdict ,(plist-get neon-review--session :overall_verdict))
+                      :null)))))))
 
 (defun neon-bridge-read-buffer (&optional target start-line end-line)
   "Return JSON with text from TARGET (buffer or file; default active buffer).
@@ -897,10 +908,18 @@ Supports one or more top-level Elisp forms."
   (setq-local header-line-format (neon--sidebar-bar "Neon")))
 
 (defun neon-pane-activate (&optional event)
-  "Activate the walkthrough stop or Neon buffer on this line."
+  "Activate the review item, walkthrough stop, or Neon buffer on this line."
   (interactive (list last-nonmenu-event))
   (when (mouse-event-p event) (posn-set-point (event-start event)))
   (cond
+   ((get-text-property (point) 'neon-review-overview)
+    (require 'neon-review)
+    (neon-review-show-overview)
+    t)
+   ((when-let* ((ridx (get-text-property (point) 'neon-review-commit-index)))
+      (require 'neon-review)
+      (neon-review-open-commit ridx)
+      t))
    ((when-let* ((idx (get-text-property (point) 'neon-stop-index)))
       (neon--walkthrough-show-index idx)
       t))
@@ -931,6 +950,10 @@ Supports one or more top-level Elisp forms."
         (if (neon-server-running-p)
             (insert (propertize "● Server live" 'face 'neon-status-ok-face) "\n")
           (insert (propertize "○ Server stopped" 'face 'warning) "\n"))
+        ;; Active code review
+        (when (and (boundp 'neon-review--session) neon-review--session
+                   (fboundp 'neon-review-insert-sidebar-section))
+          (neon-review-insert-sidebar-section neon--row-fill))
         ;; Active walkthrough
         (when neon--walkthrough
           (let ((stops (plist-get neon--walkthrough :stops))
@@ -1034,6 +1057,7 @@ Supports one or more top-level Elisp forms."
 (transient-define-prefix neon-menu ()
   "Neon (Antigravity) Emacs control."
   [["Neon"
+    ("r" "Code review…" neon-review-menu)
     ("b" "Switch *neon:* buffer" neon-switch-buffer)
     ("n" "Next tour stop" neon-walkthrough-next :if (lambda () neon--walkthrough))
     ("p" "Previous tour stop" neon-walkthrough-prev :if (lambda () neon--walkthrough))
@@ -1045,6 +1069,8 @@ Supports one or more top-level Elisp forms."
     ("3" "Code + Julia REPL" neon-layout-repl)]])
 
 ;;;; Startup hook
+
+(require 'neon-review nil t)
 
 (when neon-auto-start-server
   (add-hook 'emacs-startup-hook #'neon-ensure-server))

@@ -579,6 +579,7 @@
   :demand t
   :bind (("<f2>" . neon-menu)
          ("<f8>" . neon-sidebar-toggle)
+         ("C-c r" . neon-review-menu)
          ("M-]"  . neon-walkthrough-next)
          ("M-["  . neon-walkthrough-prev)))
 
