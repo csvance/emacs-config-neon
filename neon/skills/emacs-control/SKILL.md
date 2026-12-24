@@ -27,8 +27,13 @@ workspace with the user — not just a text editor on disk.
      (`mode: "status"` or `"diff"`, `side_by_side: true`) so the user can
      immediately review hunks and stage/commit in Magit.
    - After a multi-file refactor or non-trivial change, call
-     `emacs_start_walkthrough` with an ordered list of stops so the user can
-     step through your changes interactively (`F2 n` / `F2 p` or `M-]` / `M-[`).
+     `emacs_start_walkthrough` with an ordered list of stops (optionally with
+     per-stop inline `annotations`: collapsible `card`, collapsed `pill`, or
+     end-of-line `inline` notes + tooltips) so the user can step through your
+     changes interactively (`F2 n` / `F2 p` or `M-]` / `M-[`).
+   - To explain parts of a single function interactively without modifying the
+     file, call `emacs_annotate` to attach collapsible callout cards, pills, and
+     hover tooltips directly over code lines (`F2 c` clears them).
    - For structured reports, benchmark tables, or architecture comparisons,
      call `emacs_show_buffer` with `mode: "markdown"` and `rendered: true` so
      Emacs displays box-drawn tables and scaled headings in `*neon: <title>*`.

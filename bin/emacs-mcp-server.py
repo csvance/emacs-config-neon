@@ -1,24 +1,36 @@
 #!/usr/bin/env python3
 """Zero-dependency MCP (Model Context Protocol) server for controlling live Emacs.
 
-Bridges Antigravity / Neon to a running Emacs instance via `emacsclient --eval`
-and the `lisp/neon-bridge.el` API.  Speaks JSON-RPC 2.0 over stdio.
+Bridges Neon (Antigravity) and Claude Code to a running Emacs instance via
+`emacsclient --eval` and the `lisp/neon-bridge.el` API.  Speaks JSON-RPC 2.0
+over stdio.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from typing import Any
 
 SERVER_INFO = {
     "name": "emacs-neon",
-    "version": "0.1.0",
+    "version": "0.2.0",
 }
 
 PROTOCOL_VERSION = "2025-03-26"
+
+SERVER_INSTRUCTIONS = (
+    "Live control bridge to the user's running Emacs session (Neon config). "
+    "Use emacs_state and emacs_diagnostics to inspect what the user is looking at "
+    "and see live Flymake/Eglot diagnostics; emacs_show_file, emacs_annotate, "
+    "emacs_start_walkthrough, emacs_show_diagram, emacs_show_buffer, and "
+    "emacs_show_magit to guide the user visually in Emacs; emacs_julia_eval and "
+    "emacs_run_compile to interact with the shared REPL and compilation buffers; "
+    "and emacs_eval for arbitrary Emacs Lisp control."
+)
 
 
 def elisp_str(value: str | None) -> str:
@@ -291,6 +303,67 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "emacs_annotate",
+        "description": (
+            "Attach non-destructive interactive inline code annotations to a file in Emacs: "
+            "collapsible Catppuccin callout cards above lines ('card' or collapsed 'pill'), "
+            "end-of-line inline tags ('inline'), highlighted spans, and hover tooltips. "
+            "File on disk is never modified; user clears with F2 c."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to the source file."},
+                "annotations": {
+                    "type": "array",
+                    "description": "List of inline code annotations to place.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "line": {"type": "integer", "description": "1-based line number."},
+                            "end_line": {
+                                "type": "integer",
+                                "description": "Optional inclusive end line to highlight with hover tooltip.",
+                            },
+                            "title": {"type": "string", "description": "Short callout title."},
+                            "body": {
+                                "type": "string",
+                                "description": "Detailed explanation shown in the card and hover tooltip.",
+                            },
+                            "style": {
+                                "type": "string",
+                                "enum": ["card", "pill", "inline"],
+                                "description": "card=expanded box, pill=collapsed clickable tag, inline=end-of-line tag.",
+                            },
+                            "color": {
+                                "type": "string",
+                                "enum": [
+                                    "mauve",
+                                    "blue",
+                                    "teal",
+                                    "green",
+                                    "peach",
+                                    "yellow",
+                                    "red",
+                                    "lavender",
+                                    "sapphire",
+                                ],
+                            },
+                        },
+                        "required": ["line", "title"],
+                    },
+                },
+                "clear_others": {
+                    "type": "boolean",
+                    "description": "Clear previous Neon highlights/annotations first (default: true).",
+                },
+                "raise": {"type": "boolean", "description": "Raise the Emacs window."},
+            },
+            "required": ["file", "annotations"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "emacs_start_walkthrough",
         "description": (
             "Start an interactive multi-stop guided code walkthrough in Emacs. "
@@ -312,6 +385,25 @@ TOOLS: list[dict[str, Any]] = [
                             "end_line": {"type": "integer"},
                             "title": {"type": "string"},
                             "note": {"type": "string"},
+                            "annotations": {
+                                "type": "array",
+                                "description": "Optional inline cards/pills/tags shown on this stop.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "line": {"type": "integer"},
+                                        "end_line": {"type": "integer"},
+                                        "title": {"type": "string"},
+                                        "body": {"type": "string"},
+                                        "style": {
+                                            "type": "string",
+                                            "enum": ["card", "pill", "inline"],
+                                        },
+                                        "color": {"type": "string"},
+                                    },
+                                    "required": ["line", "title"],
+                                },
+                            },
                         },
                         "required": ["file", "line", "note"],
                     },
@@ -441,6 +533,12 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             f"(neon-bridge-show-diagram {elisp_str(args['title'])} "
             f"{elisp_str(args['content'])} {elisp_str(links_json)} "
             f"{elisp_bool(args.get('raise', False))})"
+        )
+    elif name == "emacs_annotate":
+        ann_json = json.dumps(args["annotations"])
+        expr = (
+            f"(neon-bridge-annotate {elisp_str(args['file'])} {elisp_str(ann_json)} "
+            f"{elisp_bool(args.get('clear_others', True))} {elisp_bool(args.get('raise', False))})"
         )
     elif name == "emacs_start_walkthrough":
         stops_json = json.dumps(args["stops"])

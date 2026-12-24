@@ -521,10 +521,189 @@ become clickable jump targets inside the diagram."
     (neon--log "Showed diagram %s" title)
     (neon--json `(:ok t :buffer ,buf-name))))
 
+;;;; Interactive inline code annotations (collapsible callout cards, pills, tooltips)
+
+(defun neon--wrap-text (text width)
+  "Wrap TEXT to lines of at most WIDTH characters."
+  (let ((out nil))
+    (dolist (para (split-string (or text "") "\n"))
+      (let ((line ""))
+        (dolist (word (split-string para " +" t))
+          (cond
+           ((string-empty-p line) (setq line word))
+           ((<= (+ (length line) 1 (length word)) width)
+            (setq line (concat line " " word)))
+           (t
+            (push line out)
+            (setq line word))))
+        (push line out)))
+    (nreverse out)))
+
+(defun neon--render-annotation-card (indent title body hex collapsed map)
+  "Render a Catppuccin callout card (or collapsed pill) with INDENT and HEX color."
+  (let* ((border-face `(:foreground ,hex))
+         (title-face `(:foreground ,hex :weight bold :background "#24273a"))
+         (body-face '(:foreground "#cdd6f4" :background "#24273a" :slant italic))
+         (glyph (if collapsed "▸" "▾"))
+         (hint (if collapsed " (click to expand)" " (click to collapse)"))
+         (tip (if (and body (not (string-empty-p body)))
+                  (format "%s\n\n%s" title body)
+                title)))
+    (if collapsed
+        (concat
+         indent
+         (propertize (format "╭─ %s ◆ %s%s ─╮"
+                             glyph title (propertize hint 'face '(:foreground "#6c7086")))
+                     'face title-face
+                     'mouse-face 'highlight
+                     'keymap map
+                     'pointer 'hand
+                     'help-echo tip)
+         "\n")
+      (let* ((width 68)
+             (wrapped (if (and body (not (string-empty-p body)))
+                          (neon--wrap-text body width)
+                        nil))
+             (inner-w (max width (+ (length title) 8)
+                           (if wrapped (apply #'max (mapcar #'length wrapped)) 0)))
+             (pad-len (max 2 (- inner-w (length title) 5)))
+             (header (concat
+                      indent
+                      (propertize "╭─ " 'face border-face)
+                      (propertize (format "%s ◆ %s " glyph title)
+                                  'face title-face
+                                  'mouse-face 'highlight
+                                  'keymap map
+                                  'pointer 'hand
+                                  'help-echo "Click to collapse annotation")
+                      (propertize (concat (make-string pad-len ?─) "╮") 'face border-face)))
+             (body-lines
+              (mapcar (lambda (l)
+                        (let ((pad (make-string (max 0 (- inner-w (length l))) ?\s)))
+                          (concat indent
+                                  (propertize "│ " 'face border-face)
+                                  (propertize (concat l pad) 'face body-face)
+                                  (propertize " │" 'face border-face))))
+                      wrapped))
+             (footer (concat indent
+                             (propertize (concat "╰" (make-string (+ inner-w 2) ?─) "╯")
+                                         'face border-face))))
+        (concat (mapconcat #'identity (append (list header) body-lines (list footer)) "\n")
+                "\n")))))
+
+(defun neon--toggle-annotation-overlay (ov)
+  "Toggle OV between expanded callout card and collapsed pill."
+  (when (overlayp ov)
+    (let* ((collapsed (not (overlay-get ov 'neon-collapsed)))
+           (indent (overlay-get ov 'neon-indent))
+           (title (overlay-get ov 'neon-title))
+           (body (overlay-get ov 'neon-body))
+           (hex (overlay-get ov 'neon-hex))
+           (map (overlay-get ov 'neon-keymap)))
+      (overlay-put ov 'neon-collapsed collapsed)
+      (overlay-put ov 'before-string
+                   (neon--render-annotation-card indent title body hex collapsed map)))))
+
+(defun neon--apply-annotations (buf items)
+  "Attach parsed annotation plists ITEMS onto buffer BUF; return first line."
+  (let ((first-line nil))
+    (with-current-buffer buf
+      (dolist (item items)
+        (let* ((line (or (plist-get item :line) 1))
+               (end-line (plist-get item :end_line))
+               (title (or (plist-get item :title) "Note"))
+               (body (plist-get item :body))
+               (style (or (plist-get item :style) (if body "card" "inline")))
+               (hex (or (cdr (assoc (plist-get item :color) neon--diagram-colors))
+                        "#cba6f7"))
+               (tip (if (and body (not (string-empty-p body)))
+                        (format "◆ %s\n\n%s" title body)
+                      (format "◆ %s" title))))
+          (unless first-line (setq first-line line))
+          (save-excursion
+            (goto-char (point-min))
+            (forward-line (max 0 (1- line)))
+            (let* ((line-beg (line-beginning-position))
+                   (line-end (line-end-position))
+                   ;; If annotating a blank line, inherit indentation from the
+                   ;; next non-blank line so cards always align with the code.
+                   (indent (save-excursion
+                             (while (and (not (eobp)) (looking-at-p "^[ \t]*$"))
+                               (forward-line 1))
+                             (let ((b (line-beginning-position)))
+                               (skip-chars-forward " \t")
+                               (buffer-substring-no-properties b (point))))))
+              (when end-line
+                (save-excursion
+                  (goto-char line-beg)
+                  (forward-line (max 0 (- end-line line)))
+                  (let* ((span-end (min (point-max) (1+ (line-end-position))))
+                         (hov (make-overlay line-beg span-end buf)))
+                    (overlay-put hov 'face 'neon-highlight-face)
+                    (overlay-put hov 'help-echo tip)
+                    (overlay-put hov 'priority 90)
+                    (overlay-put hov 'neon-highlight t)
+                    (push hov neon--overlays))))
+              (if (equal style "inline")
+                  (let ((ov (make-overlay line-end line-end buf)))
+                    (overlay-put ov 'after-string
+                                 (propertize (format "   ◆ %s" title)
+                                             'face `(:foreground ,hex :slant italic)
+                                             'help-echo tip
+                                             'pointer 'hand))
+                    (overlay-put ov 'neon-highlight t)
+                    (push ov neon--overlays))
+                (let* ((collapsed (equal style "pill"))
+                       (ov (make-overlay line-beg line-beg buf))
+                       (map (make-sparse-keymap)))
+                  (define-key map [mouse-1]
+                              (lambda () (interactive)
+                                (neon--toggle-annotation-overlay ov)))
+                  (overlay-put ov 'neon-highlight t)
+                  (overlay-put ov 'neon-collapsed collapsed)
+                  (overlay-put ov 'neon-indent indent)
+                  (overlay-put ov 'neon-title title)
+                  (overlay-put ov 'neon-body body)
+                  (overlay-put ov 'neon-hex hex)
+                  (overlay-put ov 'neon-keymap map)
+                  (overlay-put ov 'before-string
+                               (neon--render-annotation-card
+                                indent title body hex collapsed map))
+                  (push ov neon--overlays))))))))
+    first-line))
+
+(defun neon-bridge-annotate (file annotations-json &optional clear-others raise)
+  "Attach interactive inline code annotations from ANNOTATIONS-JSON to FILE.
+Each annotation object supports:
+  `line' (1-based, required), `end_line' (optional span highlight + tooltip),
+  `title' (required), `body' (explanation text), `style' (\"card\" [default],
+  \"pill\" [starts collapsed], or \"inline\" [end-of-line tag + tooltip]),
+  and `color' (Catppuccin accent name)."
+  (let ((path (expand-file-name file)))
+    (if (not (file-exists-p path))
+        (neon--json `(:ok :false :error ,(format "File does not exist: %s" path)))
+      (let* ((items (json-parse-string annotations-json
+                                       :object-type 'plist
+                                       :array-type 'list
+                                       :null-object nil))
+             (win (neon--editing-window))
+             (buf (find-file-noselect path)))
+        (when clear-others (neon-clear-highlights))
+        (select-window win)
+        (switch-to-buffer buf)
+        (when-let* ((first-line (neon--apply-annotations buf items)))
+          (with-current-buffer buf
+            (goto-char (point-min))
+            (forward-line (max 0 (1- first-line)))
+            (recenter 4)))
+        (neon--maybe-raise raise)
+        (neon--log "Annotated %s (%d notes)" (file-name-nondirectory path) (length items))
+        (neon--json `(:ok t :file ,path :count ,(length items)))))))
+
 ;;;; Guided Code Walkthroughs
 
 (defun neon--walkthrough-show-index (idx)
-  "Jump to stop IDX in the active walkthrough."
+  "Jump to stop IDX in the active walkthrough, rendering any stop annotations."
   (unless neon--walkthrough
     (user-error "No active Neon walkthrough"))
   (let* ((stops (plist-get neon--walkthrough :stops))
@@ -536,10 +715,14 @@ become clickable jump targets inside the diagram."
          (end-line (or (plist-get stop :end_line) line))
          (title (or (plist-get stop :title) (file-name-nondirectory file)))
          (note (or (plist-get stop :note) ""))
-         (banner (format "[%d/%d] %s — %s  (F2 n/p: next/prev, F2 c: done)"
+         (anns (plist-get stop :annotations))
+         (banner (format "[%d/%d] %s — %s  (M-]/M-[: next/prev, F2 c: done)"
                          (1+ idx) total title note)))
     (plist-put neon--walkthrough :index idx)
     (neon-bridge-show-file file line end-line banner nil t)
+    (when (and anns (> (length anns) 0))
+      (neon--apply-annotations (window-buffer (neon--editing-window))
+                               (append anns nil)))
     (neon--schedule-pane-redraw)))
 
 (defun neon-bridge-start-walkthrough (title stops-json &optional raise)
