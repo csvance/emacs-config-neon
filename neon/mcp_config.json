@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "emacs": {
+      "command": "python3",
+      "args": ["/home/cvance/.emacs.d/bin/emacs-mcp-server.py"]
+    }
+  }
+}

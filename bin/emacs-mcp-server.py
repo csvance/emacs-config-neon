@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Zero-dependency MCP (Model Context Protocol) server for controlling live Emacs.
+
+Bridges Antigravity / Neon to a running Emacs instance via `emacsclient --eval`
+and the `lisp/neon-bridge.el` API.  Speaks JSON-RPC 2.0 over stdio.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+SERVER_INFO = {
+    "name": "emacs-neon",
+    "version": "0.1.0",
+}
+
+PROTOCOL_VERSION = "2025-03-26"
+
+
+def elisp_str(value: str | None) -> str:
+    """Encode a Python string (or None) as an Emacs Lisp literal."""
+    if value is None:
+        return "nil"
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def elisp_bool(value: bool | None) -> str:
+    return "t" if value else "nil"
+
+
+def elisp_int(value: int | None) -> str:
+    return "nil" if value is None else str(int(value))
+
+
+def decode_elisp_string(raw: str) -> str:
+    """Decode a `prin1`-formatted Emacs Lisp string from emacsclient stdout."""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            decoded = json.loads(text)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+        # Fallback Elisp escape decoder
+        out: list[str] = []
+        i = 1
+        end = len(text) - 1
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+        while i < end:
+            ch = text[i]
+            if ch == "\\" and i + 1 < end:
+                nxt = text[i + 1]
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    return text
+
+
+def run_emacsclient(elisp_expr: str, timeout: int = 20) -> tuple[bool, str]:
+    """Execute ELISP_EXPR in the live Emacs server via emacsclient."""
+    cmd = ["emacsclient", "--eval", elisp_expr]
+    socket_name = os.environ.get("EMACS_SOCKET_NAME")
+    server_file = os.environ.get("EMACS_SERVER_FILE")
+    if socket_name:
+        cmd[1:1] = ["-s", socket_name]
+    elif server_file:
+        cmd[1:1] = ["-f", server_file]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False, "emacsclient executable not found on PATH."
+    except subprocess.TimeoutExpired:
+        return False, f"emacsclient timed out after {timeout}s."
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "can't find socket" in err or "No such file" in err:
+            return (
+                False,
+                f"Emacs server is not running ({err}). Start Emacs or run M-x neon-ensure-server.",
+            )
+        return False, f"emacsclient error (exit {proc.returncode}): {err}"
+
+    return True, decode_elisp_string(proc.stdout)
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "emacs_state",
+        "description": (
+            "Inspect the live Emacs session: active file/buffer, cursor line/col, "
+            "selected region text, visible windows, project root, modified files, "
+            "open Neon buffers, and active walkthrough status."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "emacs_read_buffer",
+        "description": (
+            "Read text from any open Emacs buffer or file (including unsaved edits, "
+            "*julia: ...* REPL output, *compilation* buffers, or *Messages*)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Buffer name or file path. Omit to read the active editing buffer.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-based inclusive start line (default 1).",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "1-based inclusive end line (default start_line + 400).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_diagnostics",
+        "description": (
+            "Get live Flymake / Eglot (JETLS) diagnostics (errors, warnings, notes) "
+            "for a specific buffer/file or across all open buffers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Optional buffer name or file path. Omit for all open buffers.",
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_show_file",
+        "description": (
+            "Open a file in Emacs's main editing window (never clobbering Treemacs), "
+            "jump to a line, highlight a line range, and show an optional Neon note banner."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to the file to open."},
+                "line": {"type": "integer", "description": "1-based line number to jump to."},
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional inclusive end line to highlight.",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Short explanation shown in the buffer's header line.",
+                },
+                "raise": {
+                    "type": "boolean",
+                    "description": "Raise the Emacs window to the front.",
+                },
+                "clear_others": {
+                    "type": "boolean",
+                    "description": "Clear previous Neon highlights before adding this one.",
+                },
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_show_magit",
+        "description": (
+            "Open Magit in Emacs so the user can review, stage, or commit changes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "directory": {
+                    "type": "string",
+                    "description": "Repository path. Omit to use the active project.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["status", "diff", "log"],
+                    "description": "Magit view to open (default: status).",
+                },
+                "side_by_side": {
+                    "type": "boolean",
+                    "description": "Open Magit beside the current code window.",
+                },
+                "raise": {"type": "boolean", "description": "Raise the Emacs window."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_show_buffer",
+        "description": (
+            "Create or update a *neon: <title>* buffer in Emacs (e.g., rendered Markdown "
+            "summary with box-drawn tables, code snippet, benchmark results, or review notes)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short title for *neon: TITLE*."},
+                "content": {"type": "string", "description": "Buffer contents."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["markdown", "julia", "org", "text"],
+                    "description": "Major mode (default: markdown).",
+                },
+                "rendered": {
+                    "type": "boolean",
+                    "description": "For markdown, render headings and box-drawn tables (default: true).",
+                },
+                "raise": {"type": "boolean", "description": "Raise the Emacs window."},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_show_diagram",
+        "description": (
+            "Display a zero-image, Catppuccin-colored, interactive Unicode diagram in "
+            "*neon: <title>*. Optional `links` turn labels in the diagram into clickable "
+            "buttons (mouse-1 or RET) that jump directly to file:line in another window."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Diagram title for *neon: TITLE*."},
+                "content": {
+                    "type": "string",
+                    "description": "Unicode box-drawing diagram text (first line styled as heading).",
+                },
+                "links": {
+                    "type": "array",
+                    "description": "Optional clickable nodes or colored highlights.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "match": {"type": "string", "description": "Exact text in diagram."},
+                            "file": {"type": "string", "description": "Target file path to open."},
+                            "line": {"type": "integer", "description": "1-based line number."},
+                            "color": {
+                                "type": "string",
+                                "enum": [
+                                    "mauve",
+                                    "blue",
+                                    "teal",
+                                    "green",
+                                    "peach",
+                                    "yellow",
+                                    "red",
+                                    "lavender",
+                                    "sapphire",
+                                ],
+                            },
+                        },
+                        "required": ["match"],
+                    },
+                },
+                "raise": {"type": "boolean", "description": "Raise the Emacs window."},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_start_walkthrough",
+        "description": (
+            "Start an interactive multi-stop guided code walkthrough in Emacs. "
+            "The user steps through stops with F2 n / F2 p (or M-] / M-[) or clicks "
+            "stops in the Neon sidebar pane."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Walkthrough title."},
+                "stops": {
+                    "type": "array",
+                    "description": "Ordered list of code locations to visit.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string"},
+                            "line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "title": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["file", "line", "note"],
+                    },
+                },
+                "raise": {"type": "boolean", "description": "Raise the Emacs window."},
+            },
+            "required": ["title", "stops"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_layout",
+        "description": "Switch the Emacs editing window layout.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "layout": {
+                    "type": "string",
+                    "enum": ["single", "review", "repl", "split"],
+                    "description": "single=1 window, review=code+Magit, repl=code+Julia REPL, split=2 side-by-side.",
+                },
+                "directory": {
+                    "type": "string",
+                    "description": "Optional project root for review/repl layouts.",
+                },
+            },
+            "required": ["layout"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_julia_eval",
+        "description": (
+            "Send Julia code to the user's shared per-project Julia REPL inside Emacs "
+            "(starts the REPL with --project and Revise if not already running)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Julia expression or block to evaluate."},
+                "directory": {
+                    "type": "string",
+                    "description": "Optional Julia project directory.",
+                },
+                "show": {
+                    "type": "boolean",
+                    "description": "Display the REPL window (default: true).",
+                },
+                "session": {
+                    "type": "string",
+                    "description": "Optional session label (e.g. 'process-1', 'process-2') for multiple REPLs.",
+                },
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_run_compile",
+        "description": (
+            "Run a command (such as Julia Pkg.test()) in an Emacs compilation-mode buffer "
+            "with clickable error and Julia stacktrace links."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to execute."},
+                "directory": {"type": "string", "description": "Working directory."},
+                "name": {"type": "string", "description": "Short label for *neon-cmd: NAME*."},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "emacs_eval",
+        "description": (
+            "Evaluate arbitrary Emacs Lisp in the running Emacs instance for full control "
+            "over buffers, windows, modes, packages, and commands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "elisp": {"type": "string", "description": "Emacs Lisp form to evaluate."}
+            },
+            "required": ["elisp"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    if name == "emacs_state":
+        expr = "(neon-bridge-state)"
+    elif name == "emacs_read_buffer":
+        expr = (
+            f"(neon-bridge-read-buffer {elisp_str(args.get('target'))} "
+            f"{elisp_int(args.get('start_line'))} {elisp_int(args.get('end_line'))})"
+        )
+    elif name == "emacs_diagnostics":
+        expr = f"(neon-bridge-diagnostics {elisp_str(args.get('target'))})"
+    elif name == "emacs_show_file":
+        expr = (
+            f"(neon-bridge-show-file {elisp_str(args['file'])} "
+            f"{elisp_int(args.get('line'))} {elisp_int(args.get('end_line'))} "
+            f"{elisp_str(args.get('note'))} {elisp_bool(args.get('raise', False))} "
+            f"{elisp_bool(args.get('clear_others', False))})"
+        )
+    elif name == "emacs_show_magit":
+        expr = (
+            f"(neon-bridge-show-magit {elisp_str(args.get('directory'))} "
+            f"{elisp_str(args.get('mode', 'status'))} "
+            f"{elisp_bool(args.get('side_by_side', False))} "
+            f"{elisp_bool(args.get('raise', False))})"
+        )
+    elif name == "emacs_show_buffer":
+        rendered = args.get("rendered", True)
+        expr = (
+            f"(neon-bridge-show-buffer {elisp_str(args['title'])} "
+            f"{elisp_str(args['content'])} {elisp_str(args.get('mode', 'markdown'))} "
+            f"{elisp_bool(rendered)} {elisp_bool(args.get('raise', False))})"
+        )
+    elif name == "emacs_show_diagram":
+        links_json = json.dumps(args["links"]) if args.get("links") else None
+        expr = (
+            f"(neon-bridge-show-diagram {elisp_str(args['title'])} "
+            f"{elisp_str(args['content'])} {elisp_str(links_json)} "
+            f"{elisp_bool(args.get('raise', False))})"
+        )
+    elif name == "emacs_start_walkthrough":
+        stops_json = json.dumps(args["stops"])
+        expr = (
+            f"(neon-bridge-start-walkthrough {elisp_str(args['title'])} "
+            f"{elisp_str(stops_json)} {elisp_bool(args.get('raise', False))})"
+        )
+    elif name == "emacs_layout":
+        expr = (
+            f"(neon-bridge-layout {elisp_str(args['layout'])} "
+            f"{elisp_str(args.get('directory'))})"
+        )
+    elif name == "emacs_julia_eval":
+        expr = (
+            f"(neon-bridge-julia-eval {elisp_str(args['code'])} "
+            f"{elisp_str(args.get('directory'))} {elisp_bool(args.get('show', True))} "
+            f"{elisp_str(args.get('session'))})"
+        )
+    elif name == "emacs_run_compile":
+        expr = (
+            f"(neon-bridge-run-compile {elisp_str(args['command'])} "
+            f"{elisp_str(args.get('directory'))} {elisp_str(args.get('name'))})"
+        )
+    elif name == "emacs_eval":
+        expr = f"(neon-bridge-eval {elisp_str(args['elisp'])})"
+    else:
+        return False, f"Unknown tool: {name}"
+
+    return run_emacsclient(expr)
+
+
+def send(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def handle_message(msg: dict[str, Any]) -> None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion") or PROTOCOL_VERSION
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": client_version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": SERVER_INFO,
+                },
+            }
+        )
+    elif method in ("notifications/initialized", "initialized"):
+        return
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        tool_name = params.get("name", "")
+        tool_args = params.get("arguments") or {}
+        try:
+            ok, output = call_tool(tool_name, tool_args)
+        except KeyError as exc:
+            ok, output = False, f"Missing required argument: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            ok, output = False, f"Tool execution error: {exc}"
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": output}],
+                    "isError": not ok,
+                },
+            }
+        )
+    elif msg_id is not None:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        )
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"emacs-mcp-server: invalid JSON: {exc}\n")
+            continue
+        handle_message(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

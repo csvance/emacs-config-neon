@@ -1,0 +1,869 @@
+;;; neon-bridge.el --- Full Neon (Antigravity) control over Emacs -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Connects a live Emacs session to Neon via `emacsclient' (and the bundled
+;; Emacs MCP server in bin/emacs-mcp-server.py).
+;;
+;; Capabilities:
+;;   - Inspect Emacs state: active buffer, point, region, visible windows,
+;;     open buffers, Flymake/JETLS diagnostics, and unsaved buffer text.
+;;   - Drive the UI: open files to exact line ranges with highlights & notes,
+;;     pop open Magit status/diff/log for change review, display rendered
+;;     Markdown/code buffers (*neon: ...*), switch layouts, run commands in
+;;     compilation-mode, and evaluate Julia code in the shared project REPL.
+;;   - Guided walkthroughs: Neon can push a multi-stop tour of changes across
+;;     files; step through with F2 n / F2 p (or M-] / M-[) or click stops in
+;;     the Neon sidebar pane below Treemacs.
+;;   - Arbitrary Elisp evaluation (`neon-bridge-eval') for full control.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'project)
+(require 'pulse)
+(require 'seq)
+(require 'server)
+(require 'subr-x)
+(require 'transient)
+
+(declare-function flymake-diagnostics "flymake")
+(declare-function flymake-diagnostic-beg "flymake")
+(declare-function flymake-diagnostic-end "flymake")
+(declare-function flymake-diagnostic-text "flymake")
+(declare-function flymake-diagnostic-type "flymake")
+(declare-function magit-status-setup-buffer "magit-status")
+(declare-function magit-diff-working-tree "magit-diff")
+(declare-function magit-log-current "magit-log")
+(declare-function magit-toplevel "magit-git")
+(declare-function magit-display-buffer-same-window-except-diff-v1 "magit-mode")
+(declare-function my/markdown-view "init")
+(declare-function julia-ide-send-string "julia-ide")
+(declare-function julia-ide-repl "julia-ide")
+(declare-function julia-ide-project-root "julia-ide")
+(declare-function treemacs "treemacs")
+(declare-function treemacs-current-visibility "treemacs")
+(declare-function treemacs-get-local-window "treemacs")
+(defvar magit-display-buffer-function)
+
+(defgroup neon nil
+  "Neon (Antigravity) integration and live Emacs control."
+  :group 'tools)
+
+(defcustom neon-auto-start-server t
+  "Start the Emacs server automatically so Neon can connect via emacsclient."
+  :type 'boolean)
+
+(defcustom neon-raise-frame-on-show nil
+  "When non-nil, raise the Emacs frame whenever Neon opens a file or buffer."
+  :type 'boolean)
+
+(defcustom neon-pane-height 0.25
+  "Height of the Neon pane below Treemacs, as a fraction of the frame."
+  :type 'number)
+
+(defface neon-highlight-face
+  '((((class color) (background dark))
+     :background "#313244" :extend t)
+    (t :inherit highlight :extend t))
+  "Face used to highlight lines Neon is pointing out.")
+
+(defface neon-header-note-face
+  '((((class color) (background dark))
+     :background "#313244" :foreground "#cba6f7" :weight bold)
+    (t :inherit header-line :weight bold))
+  "Face for Neon's header-line annotation banner.")
+
+(defface neon-status-ok-face
+  '((((class color) (background dark)) :foreground "#a6e3a1" :weight bold)
+    (t :inherit success))
+  "Face for active Neon connection indicator.")
+
+;;;; State & activity log
+
+(defvar neon--overlays nil
+  "Active highlight overlays created by Neon.")
+
+(defvar neon--noted-buffers nil
+  "Buffers whose `header-line-format' was temporarily overridden by Neon.")
+
+(defvar neon--activity nil
+  "Recent Neon actions as a list of (TIME . SUMMARY), newest first.")
+
+(defvar neon--walkthrough nil
+  "Active walkthrough plist: (:title STRING :stops VECTOR :index INT).")
+
+(defvar neon--last-status "ready"
+  "Short status string shown in the mode-line / sidebar.")
+
+(defun neon--log (fmt &rest args)
+  "Record a timestamped entry in `*neon-log*' and the recent activity list."
+  (let* ((msg (apply #'format fmt args))
+         (ts (format-time-string "%H:%M:%S"))
+         (buf (get-buffer-create "*neon-log*")))
+    (setq neon--last-status msg)
+    (push (cons ts msg) neon--activity)
+    (when (> (length neon--activity) 30)
+      (setcdr (nthcdr 29 neon--activity) nil))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (goto-char (point-max))
+        (insert (format "[%s] %s\n" ts msg))))
+    (neon--schedule-pane-redraw)))
+
+(defun neon--json (obj)
+  "Serialize OBJ to a JSON string using Emacs's native serializer."
+  (json-serialize obj :null-object :null :false-object :false))
+
+;;;; Server management
+
+(defun neon-ensure-server ()
+  "Ensure the Emacs server is running so `emacsclient' can connect."
+  (interactive)
+  (unless (or (daemonp) (and (boundp 'server-process) (process-live-p server-process)))
+    (server-start))
+  (neon--schedule-pane-redraw)
+  (when (called-interactively-p 'interactive)
+    (message "Emacs server running (socket: %s)"
+             (expand-file-name server-name server-socket-dir))))
+
+(defun neon-server-running-p ()
+  "Return non-nil if the Emacs server socket is live."
+  (or (daemonp)
+      (and (boundp 'server-process) (process-live-p server-process))))
+
+;;;; Window & highlight helpers
+
+(defun neon--editing-window ()
+  "Return a live non-sidebar editing window, preferring the selected one."
+  (let ((sel (selected-window)))
+    (if (and (window-live-p sel)
+             (not (window-parameter sel 'window-side))
+             (not (window-minibuffer-p sel)))
+        sel
+      (or (seq-find (lambda (w)
+                      (and (not (window-parameter w 'window-side))
+                           (not (window-minibuffer-p w))))
+                    (window-list nil 'nomini))
+          sel))))
+
+(defun neon--maybe-raise (&optional force)
+  "Raise the selected frame if FORCE or `neon-raise-frame-on-show' is non-nil."
+  (when (and (or force neon-raise-frame-on-show) (display-graphic-p))
+    (raise-frame (selected-frame))))
+
+(defun neon-clear-highlights ()
+  "Remove all Neon highlight overlays and header-line notes."
+  (interactive)
+  (dolist (ov neon--overlays)
+    (when (overlayp ov) (delete-overlay ov)))
+  (setq neon--overlays nil)
+  (dolist (entry neon--noted-buffers)
+    (let ((buf (car entry))
+          (orig (cdr entry)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (setq-local header-line-format orig)))))
+  (setq neon--noted-buffers nil))
+
+(defun neon--set-buffer-note (buffer note)
+  "Display NOTE in BUFFER's header line, remembering its original value."
+  (when (and note (not (string-empty-p note)))
+    (with-current-buffer buffer
+      (unless (assq buffer neon--noted-buffers)
+        (push (cons buffer header-line-format) neon--noted-buffers))
+      (setq-local header-line-format
+                  (propertize (concat " ◆ Neon: " note " ")
+                              'face 'neon-header-note-face)))))
+
+(defun neon--highlight-lines (buffer start-line end-line)
+  "Highlight START-LINE through END-LINE in BUFFER."
+  (with-current-buffer buffer
+    (save-excursion
+      (goto-char (point-min))
+      (forward-line (max 0 (1- start-line)))
+      (let ((beg (line-beginning-position)))
+        (forward-line (max 0 (- (or end-line start-line) start-line)))
+        (let* ((end (min (point-max) (1+ (line-end-position))))
+               (ov (make-overlay beg end buffer)))
+          (overlay-put ov 'face 'neon-highlight-face)
+          (overlay-put ov 'priority 100)
+          (overlay-put ov 'neon-highlight t)
+          (push ov neon--overlays)
+          (pulse-momentary-highlight-region beg end))))))
+
+;;;; Inspection API (called by Neon via MCP / emacsclient)
+
+(defun neon-bridge-state ()
+  "Return a JSON snapshot of the current Emacs session state."
+  (let* ((win (neon--editing-window))
+         (buf (window-buffer win))
+         (vis-wins
+          (vconcat
+           (mapcar
+            (lambda (w)
+              (with-current-buffer (window-buffer w)
+                `(:buffer ,(buffer-name)
+                  :file ,(or buffer-file-name :null)
+                  :mode ,(symbol-name major-mode)
+                  :side ,(if-let* ((s (window-parameter w 'window-side)))
+                             (symbol-name s) :null)
+                  :point_line ,(line-number-at-pos (window-point w))
+                  :selected ,(if (eq w (selected-window)) t :false))))
+            (window-list nil 'nomini))))
+         (modified
+          (vconcat
+           (delq nil
+                 (mapcar (lambda (b)
+                           (when (and (buffer-file-name b) (buffer-modified-p b))
+                             (buffer-file-name b)))
+                         (buffer-list)))))
+         (open-files
+          (vconcat
+           (seq-take
+            (delq nil (mapcar #'buffer-file-name (buffer-list)))
+            30)))
+         (neon-bufs
+          (vconcat
+           (delq nil (mapcar (lambda (b)
+                               (when (string-prefix-p "*neon:" (buffer-name b))
+                                 (buffer-name b)))
+                             (buffer-list))))))
+    (with-current-buffer buf
+      (let* ((proj (when-let* ((p (project-current nil))) (expand-file-name (project-root p))))
+             (region (when (use-region-p)
+                       (let ((text (buffer-substring-no-properties
+                                    (region-beginning) (region-end))))
+                         `(:start_line ,(line-number-at-pos (region-beginning))
+                           :end_line ,(line-number-at-pos (region-end))
+                           :text ,(if (> (length text) 8000)
+                                      (concat (substring text 0 8000) "\n... [truncated]")
+                                    text))))))
+        (neon--json
+         `(:active_buffer ,(buffer-name)
+           :active_file ,(or buffer-file-name :null)
+           :major_mode ,(symbol-name major-mode)
+           :default_directory ,(expand-file-name default-directory)
+           :project_root ,(or proj :null)
+           :line ,(line-number-at-pos (window-point win))
+           :column ,(save-excursion (goto-char (window-point win)) (current-column))
+           :region ,(or region :null)
+           :windows ,vis-wins
+           :modified_files ,modified
+           :open_files ,open-files
+           :neon_buffers ,neon-bufs
+           :walkthrough ,(if neon--walkthrough
+                             `(:title ,(plist-get neon--walkthrough :title)
+                               :index ,(plist-get neon--walkthrough :index)
+                               :total ,(length (plist-get neon--walkthrough :stops)))
+                           :null)))))))
+
+(defun neon-bridge-read-buffer (&optional target start-line end-line)
+  "Return JSON with text from TARGET (buffer or file; default active buffer).
+Optional START-LINE and END-LINE (1-based inclusive) slice the buffer."
+  (let* ((buf (cond
+               ((or (null target) (string-empty-p target))
+                (window-buffer (neon--editing-window)))
+               ((get-buffer target))
+               ((get-file-buffer target))
+               ((file-exists-p target) (find-file-noselect target))
+               (t nil))))
+    (if (not (buffer-live-p buf))
+        (neon--json `(:ok :false :error ,(format "Buffer or file not found: %s" target)))
+      (with-current-buffer buf
+        (save-excursion
+          (let* ((total (count-lines (point-min) (point-max)))
+                 (s (max 1 (or start-line 1)))
+                 (e (min (max total 1) (or end-line (+ s 400))))
+                 (beg (progn (goto-char (point-min)) (forward-line (1- s)) (point)))
+                 (end (progn (goto-char (point-min)) (forward-line e) (point)))
+                 (text (buffer-substring-no-properties beg end)))
+            (neon--json
+             `(:ok t
+               :buffer ,(buffer-name)
+               :file ,(or buffer-file-name :null)
+               :mode ,(symbol-name major-mode)
+               :modified ,(if (buffer-modified-p) t :false)
+               :total_lines ,total
+               :start_line ,s
+               :end_line ,e
+               :content ,text))))))))
+
+(defun neon-bridge-diagnostics (&optional target)
+  "Return Flymake/Eglot diagnostics as JSON for TARGET, or all open buffers."
+  (let ((bufs (if (and target (not (string-empty-p target)))
+                  (delq nil (list (or (get-buffer target) (get-file-buffer target))))
+                (seq-filter (lambda (b)
+                              (and (boundp 'flymake-mode)
+                                   (buffer-local-value 'flymake-mode b)))
+                            (buffer-list))))
+        (results nil))
+    (dolist (buf bufs)
+      (with-current-buffer buf
+        (when (bound-and-true-p flymake-mode)
+          (dolist (d (flymake-diagnostics))
+            (let* ((beg (flymake-diagnostic-beg d))
+                   (type (flymake-diagnostic-type d)))
+              (push `(:buffer ,(buffer-name)
+                      :file ,(or buffer-file-name :null)
+                      :line ,(line-number-at-pos beg)
+                      :column ,(save-excursion (goto-char beg) (current-column))
+                      :severity ,(symbol-name type)
+                      :message ,(flymake-diagnostic-text d))
+                    results))))))
+    (neon--json `(:ok t :count ,(length results) :diagnostics ,(vconcat (nreverse results))))))
+
+;;;; Display & Control API
+
+(defun neon-bridge-show-file (file &optional line end-line note raise clear-others)
+  "Open FILE in the editing window, jump to LINE, highlight range, show NOTE.
+When RAISE is non-nil, raise the frame; CLEAR-OTHERS clears prior highlights."
+  (let ((path (expand-file-name file)))
+    (if (not (file-exists-p path))
+        (neon--json `(:ok :false :error ,(format "File does not exist: %s" path)))
+      (when clear-others (neon-clear-highlights))
+      (let* ((win (neon--editing-window))
+             (buf (find-file-noselect path)))
+        (select-window win)
+        (switch-to-buffer buf)
+        (when line
+          (goto-char (point-min))
+          (forward-line (max 0 (1- line)))
+          (recenter)
+          (neon--highlight-lines buf line (or end-line line)))
+        (when note
+          (neon--set-buffer-note buf note)
+          (message "Neon: %s" note))
+        (neon--maybe-raise raise)
+        (neon--log "Showed %s%s"
+                   (file-name-nondirectory path)
+                   (if line (format ":%d" line) ""))
+        (neon--json `(:ok t :buffer ,(buffer-name buf) :file ,path :line ,(or line 1)))))))
+
+(defun neon-bridge-show-magit (&optional directory mode side-by-side raise)
+  "Open Magit for DIRECTORY (defaults to current project).
+MODE is \"status\" (default), \"diff\", or \"log\".
+When SIDE-BY-SIDE is non-nil, show Magit beside the current editing window."
+  (require 'magit)
+  (let* ((win (neon--editing-window))
+         (dir (expand-file-name
+               (or (and directory (not (string-empty-p directory)) directory)
+                   (with-current-buffer (window-buffer win)
+                     (or (when-let* ((p (project-current nil))) (project-root p))
+                         default-directory)))))
+         (default-directory dir)
+         (top (magit-toplevel dir)))
+    (if (not top)
+        (neon--json `(:ok :false :error ,(format "Not a Git repository: %s" dir)))
+      (select-window win)
+      (when side-by-side
+        (let ((other (window-in-direction 'right win)))
+          (if (and other (not (window-parameter other 'window-side)))
+              (select-window other)
+            (select-window (split-window-right)))))
+      (let ((magit-display-buffer-function #'magit-display-buffer-same-window-except-diff-v1))
+        (pcase (or mode "status")
+          ("diff" (magit-diff-working-tree))
+          ("log" (magit-log-current (list "HEAD")))
+          (_ (magit-status-setup-buffer top))))
+      (neon--maybe-raise raise)
+      (neon--log "Opened Magit (%s) in %s"
+                 (or mode "status")
+                 (file-name-nondirectory (directory-file-name top)))
+      (neon--json `(:ok t :repo ,top :mode ,(or mode "status"))))))
+
+(defun neon-bridge-show-buffer (title content &optional mode rendered raise)
+  "Create or update `*neon: TITLE*' with CONTENT and display it cleanly.
+MODE may be \"markdown\" (default), \"julia\", \"org\", or \"text\".
+When RENDERED is non-nil and MODE is \"markdown\", apply `my/markdown-view'."
+  (let* ((buf-name (format "*neon: %s*" title))
+         (buf (get-buffer-create buf-name))
+         (win (neon--editing-window)))
+    (select-window win)
+    (switch-to-buffer buf)
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (when (fboundp 'md-tables-clear) (ignore-errors (md-tables-clear)))
+        (erase-buffer)
+        (insert content)
+        (goto-char (point-min)))
+      (pcase (or mode "markdown")
+        ("markdown"
+         (if (and rendered (fboundp 'my/markdown-view))
+             (my/markdown-view)
+           (if (fboundp 'gfm-mode) (gfm-mode) (text-mode))))
+        ("julia"
+         (cond ((fboundp 'julia-ts-mode) (julia-ts-mode))
+               ((fboundp 'julia-mode) (julia-mode))
+               (t (prog-mode))))
+        ("org" (org-mode))
+        (_ (text-mode)))
+      (visual-line-mode 1)
+      (setq-local buffer-read-only t))
+    (neon--maybe-raise raise)
+    (neon--log "Displayed buffer %s" buf-name)
+    (neon--json `(:ok t :buffer ,buf-name))))
+
+;;;; Interactive zero-image Unicode diagrams (clickable nodes -> file:line)
+
+(defconst neon--diagram-colors
+  '(("mauve"    . "#cba6f7")
+    ("blue"     . "#89b4fa")
+    ("teal"     . "#94e2d5")
+    ("green"    . "#a6e3a1")
+    ("peach"    . "#fab387")
+    ("yellow"   . "#f9e2af")
+    ("red"      . "#f38ba8")
+    ("lavender" . "#b4befe")
+    ("sapphire" . "#74c7ec"))
+  "Catppuccin Mocha accent colors for Neon diagram nodes.")
+
+(defvar-keymap neon-diagram-mode-map
+  :parent special-mode-map
+  "RET" #'neon-diagram-follow
+  "<mouse-1>" #'neon-diagram-follow
+  "TAB" #'forward-button
+  "<backtab>" #'backward-button)
+
+(define-derived-mode neon-diagram-mode special-mode "Neon-Diagram"
+  "Interactive clickable Unicode diagram rendered by Neon."
+  (setq-local truncate-lines t)
+  (display-line-numbers-mode -1))
+
+(defun neon-diagram-follow (&optional event)
+  "Jump to the file:line associated with the diagram node at point or EVENT."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event) (posn-set-point (event-start event)))
+  (let ((file (get-text-property (point) 'neon-link-file))
+        (line (get-text-property (point) 'neon-link-line)))
+    (unless file (user-error "No jump target on this node"))
+    (let* ((diag-win (selected-window))
+           (other (or (seq-find (lambda (w)
+                                  (and (not (eq w diag-win))
+                                       (not (window-parameter w 'window-side))
+                                       (not (window-minibuffer-p w))))
+                                (window-list nil 'nomini))
+                      (split-window-right))))
+      (select-window other)
+      (find-file file)
+      (when line
+        (goto-char (point-min))
+        (forward-line (max 0 (1- line)))
+        (recenter)
+        (pulse-momentary-highlight-one-line (point))))))
+
+(defun neon--diagram-colorize-chrome ()
+  "Style box-drawing borders, arrows, and title lines in the diagram buffer."
+  (save-excursion
+    ;; Box borders in subtle overlay gray
+    (goto-char (point-min))
+    (while (re-search-forward "[╭╮╰╯┌┐└┘├┤┬┴┼─│═║]+" nil t)
+      (put-text-property (match-beginning 0) (match-end 0)
+                         'face '(:foreground "#6c7086")))
+    ;; Arrows in Catppuccin sapphire
+    (goto-char (point-min))
+    (while (re-search-forward "[▶▼◀▲►◄▸▾]+" nil t)
+      (put-text-property (match-beginning 0) (match-end 0)
+                         'face '(:foreground "#74c7ec" :weight bold)))
+    ;; First line title in bold mauve
+    (goto-char (point-min))
+    (when (looking-at "^.+$")
+      (put-text-property (match-beginning 0) (match-end 0)
+                         'face '(:foreground "#cba6f7" :weight bold :height 1.2)))))
+
+(defun neon-bridge-show-diagram (title content &optional links-json raise)
+  "Show a zero-image Catppuccin Unicode diagram in `*neon: TITLE*'.
+LINKS-JSON is an optional JSON array of objects with `match', `file', `line',
+and optional `color' (mauve/blue/teal/green/peach/yellow/red/lavender) that
+become clickable jump targets inside the diagram."
+  (let* ((buf-name (format "*neon: %s*" title))
+         (buf (get-buffer-create buf-name))
+         (win (neon--editing-window))
+         (links (when (and links-json (not (string-empty-p links-json)))
+                  (json-parse-string links-json :object-type 'plist
+                                     :array-type 'list :null-object nil))))
+    (select-window win)
+    (switch-to-buffer buf)
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert content)
+        (neon-diagram-mode)
+        (neon--diagram-colorize-chrome)
+        (dolist (lnk links)
+          (let* ((needle (plist-get lnk :match))
+                 (file (plist-get lnk :file))
+                 (line (plist-get lnk :line))
+                 (hex (or (cdr (assoc (plist-get lnk :color) neon--diagram-colors))
+                          "#89b4fa")))
+            (when (and needle (not (string-empty-p needle)))
+              (save-excursion
+                (goto-char (point-min))
+                (while (search-forward needle nil t)
+                  (let ((beg (match-beginning 0))
+                        (end (match-end 0)))
+                    (if file
+                        (progn
+                          (make-text-button
+                           beg end
+                           'face `(:foreground ,hex :weight bold :underline t)
+                           'mouse-face 'highlight
+                           'help-echo (format "Click or RET -> %s:%s"
+                                              (file-name-nondirectory file) (or line 1))
+                           'action (lambda (_btn) (neon-diagram-follow))
+                           'follow-link t)
+                          (add-text-properties beg end
+                                               (list 'neon-link-file (expand-file-name file)
+                                                     'neon-link-line line)))
+                      (put-text-property beg end 'face `(:foreground ,hex :weight bold)))))))))
+        (goto-char (point-min))))
+    (neon--maybe-raise raise)
+    (neon--log "Showed diagram %s" title)
+    (neon--json `(:ok t :buffer ,buf-name))))
+
+;;;; Guided Code Walkthroughs
+
+(defun neon--walkthrough-show-index (idx)
+  "Jump to stop IDX in the active walkthrough."
+  (unless neon--walkthrough
+    (user-error "No active Neon walkthrough"))
+  (let* ((stops (plist-get neon--walkthrough :stops))
+         (total (length stops))
+         (idx (max 0 (min idx (1- total))))
+         (stop (aref stops idx))
+         (file (plist-get stop :file))
+         (line (or (plist-get stop :line) 1))
+         (end-line (or (plist-get stop :end_line) line))
+         (title (or (plist-get stop :title) (file-name-nondirectory file)))
+         (note (or (plist-get stop :note) ""))
+         (banner (format "[%d/%d] %s — %s  (F2 n/p: next/prev, F2 c: done)"
+                         (1+ idx) total title note)))
+    (plist-put neon--walkthrough :index idx)
+    (neon-bridge-show-file file line end-line banner nil t)
+    (neon--schedule-pane-redraw)))
+
+(defun neon-bridge-start-walkthrough (title stops-json &optional raise)
+  "Start an interactive multi-stop walkthrough titled TITLE from STOPS-JSON."
+  (let* ((parsed (json-parse-string stops-json
+                                    :object-type 'plist
+                                    :array-type 'array
+                                    :null-object nil
+                                    :false-object nil)))
+    (if (or (not (vectorp parsed)) (= (length parsed) 0))
+        (neon--json `(:ok :false :error "Walkthrough requires a non-empty JSON array of stops"))
+      (setq neon--walkthrough (list :title title :stops parsed :index 0))
+      (neon--walkthrough-show-index 0)
+      (neon--maybe-raise raise)
+      (neon--log "Started walkthrough: %s (%d stops)" title (length parsed))
+      (neon--json `(:ok t :title ,title :stops ,(length parsed))))))
+
+(defun neon-walkthrough-next ()
+  "Move to the next stop in the active Neon walkthrough."
+  (interactive)
+  (unless neon--walkthrough (user-error "No active Neon walkthrough"))
+  (let* ((idx (plist-get neon--walkthrough :index))
+         (total (length (plist-get neon--walkthrough :stops))))
+    (if (< (1+ idx) total)
+        (neon--walkthrough-show-index (1+ idx))
+      (message "End of walkthrough (%d/%d) — press F2 c to clear" total total))))
+
+(defun neon-walkthrough-prev ()
+  "Move to the previous stop in the active Neon walkthrough."
+  (interactive)
+  (unless neon--walkthrough (user-error "No active Neon walkthrough"))
+  (let ((idx (plist-get neon--walkthrough :index)))
+    (if (> idx 0)
+        (neon--walkthrough-show-index (1- idx))
+      (message "Already at first walkthrough stop (1/%d)"
+               (length (plist-get neon--walkthrough :stops))))))
+
+(defun neon-clear ()
+  "Clear Neon highlights, header notes, and any active walkthrough."
+  (interactive)
+  (neon-clear-highlights)
+  (setq neon--walkthrough nil)
+  (neon--schedule-pane-redraw)
+  (message "Cleared Neon highlights and walkthrough"))
+
+;;;; Layouts
+
+(defun neon-layout-single ()
+  "Single editing window beside the sidebar."
+  (interactive)
+  (let ((win (neon--editing-window)))
+    (select-window win)
+    (delete-other-windows)))
+
+(defun neon-layout-review (&optional directory)
+  "Two-column review layout: code on the left, Magit status on the right."
+  (interactive)
+  (neon-layout-single)
+  (neon-bridge-show-magit directory "status" t nil))
+
+(defun neon-layout-repl (&optional directory)
+  "Coding layout: editor on top, project Julia REPL on bottom."
+  (interactive)
+  (neon-layout-single)
+  (require 'julia-ide)
+  (julia-ide-repl directory t))
+
+(defun neon-layout-split ()
+  "Two editing windows side-by-side beside the sidebar."
+  (interactive)
+  (neon-layout-single)
+  (split-window-right))
+
+(defun neon-bridge-layout (layout &optional directory)
+  "Switch the editing area to LAYOUT (\"single\", \"review\", \"repl\", \"split\")."
+  (pcase layout
+    ("single" (neon-layout-single))
+    ("review" (neon-layout-review directory))
+    ("repl" (neon-layout-repl directory))
+    ("split" (neon-layout-split))
+    (_ (error "Unknown layout: %s" layout)))
+  (neon--log "Switched layout to %s" layout)
+  (neon--json `(:ok t :layout ,layout)))
+
+;;;; Julia REPL & Compilation execution
+
+(defun neon-bridge-julia-eval (code &optional directory show session)
+  "Send Julia CODE to the project REPL for DIRECTORY (optional named SESSION)."
+  (require 'julia-ide)
+  (let ((buf (julia-ide-send-string code directory (if (null show) t show) session)))
+    (neon--log "Sent Julia code to %s" (buffer-name buf))
+    (neon--json `(:ok t :buffer ,(buffer-name buf)))))
+
+(defun neon-bridge-run-compile (command &optional directory name)
+  "Run shell COMMAND in a `compilation-mode' buffer (clickable errors/stacktraces)."
+  (let* ((default-directory (expand-file-name
+                             (or (and directory (not (string-empty-p directory)) directory)
+                                 (with-current-buffer (window-buffer (neon--editing-window))
+                                   default-directory))))
+         (buf-name (format "*neon-cmd: %s*" (or name "run")))
+         (buf (compilation-start command nil (lambda (_) buf-name))))
+    (neon--log "Ran command: %s" command)
+    (neon--json `(:ok t :buffer ,(buffer-name buf) :directory ,default-directory))))
+
+(defun neon-bridge-notify (msg &optional _level)
+  "Log MSG to Neon activity and echo it in Emacs."
+  (neon--log "%s" msg)
+  (message "◆ Neon: %s" msg)
+  (neon--json `(:ok t)))
+
+(defun neon-bridge-eval (elisp-string)
+  "Evaluate arbitrary ELISP-STRING in Emacs and return JSON result."
+  (condition-case err
+      (let ((val (eval (read elisp-string) t)))
+        (neon--log "Eval: %s" (truncate-string-to-width elisp-string 50 nil nil "…"))
+        (neon--json `(:ok t :result ,(prin1-to-string val))))
+    (error
+     (neon--json `(:ok :false :error ,(error-message-string err))))))
+
+;;;; Sidebar pane (*neon*) below Treemacs, with draggable resize bar
+
+(defun neon--sidebar-drag-bar (event)
+  "Resize the window above the Neon sidebar header bar on mouse drag."
+  (interactive "e")
+  (when-let* ((win (posn-window (event-start event)))
+              ((window-live-p win))
+              (above (window-in-direction 'above win t)))
+    (let* ((bottom (lambda () (+ (window-pixel-top above) (window-pixel-height above))))
+           (offset (- (cddr (mouse-pixel-position)) (funcall bottom)))
+           ev)
+      (track-mouse
+        (setq track-mouse 'dragging)
+        (while (mouse-movement-p (setq ev (read-event)))
+          (when-let* ((y (cddr (mouse-pixel-position))))
+            (ignore-errors
+              (adjust-window-trailing-edge above (- y offset (funcall bottom)) nil t)))))
+      (unless (eq (event-basic-type ev) 'mouse-1)
+        (push ev unread-command-events)))))
+
+(defvar neon--bar-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [header-line down-mouse-1] #'neon--sidebar-drag-bar)
+    (define-key map [header-line mouse-1] #'ignore)
+    map))
+
+(defun neon--sidebar-bar (title)
+  "Header-line bar for TITLE that drags to resize."
+  (propertize (concat " " title (propertize " " 'display '(space :align-to right)))
+              'face '(:inherit header-line :weight bold)
+              'keymap neon--bar-map
+              'pointer 'nhdrag
+              'help-echo "Drag to resize"))
+
+(defconst neon--pane-name "*neon*")
+(defconst neon--row-fill (propertize " " 'display '(space :align-to right)))
+
+(defvar-keymap neon-pane-mode-map
+  :parent special-mode-map
+  "RET" #'neon-pane-activate
+  "<mouse-1>" #'neon-pane-activate
+  "n" #'neon-walkthrough-next
+  "p" #'neon-walkthrough-prev
+  "c" #'neon-clear
+  "g" #'neon--pane-redraw)
+
+(define-derived-mode neon-pane-mode special-mode "Neon"
+  "Sidebar status pane for Neon bridge, walkthroughs, and Neon buffers."
+  (setq-local truncate-lines t)
+  (setq-local cursor-type nil)
+  (setq-local mode-line-format nil)
+  (setq-local header-line-format (neon--sidebar-bar "Neon")))
+
+(defun neon-pane-activate (&optional event)
+  "Activate the walkthrough stop or Neon buffer on this line."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event) (posn-set-point (event-start event)))
+  (cond
+   ((when-let* ((idx (get-text-property (point) 'neon-stop-index)))
+      (neon--walkthrough-show-index idx)
+      t))
+   ((when-let* ((buf (get-text-property (point) 'neon-buffer)))
+      (when (buffer-live-p buf)
+        (select-window (neon--editing-window))
+        (switch-to-buffer buf))
+      t))
+   (t (user-error "Nothing actionable on this line"))))
+
+(defun neon--pane-buffer ()
+  "Return or create the `*neon*' sidebar buffer."
+  (or (get-buffer neon--pane-name)
+      (with-current-buffer (get-buffer-create neon--pane-name)
+        (neon-pane-mode)
+        (display-line-numbers-mode -1)
+        (neon--pane-redraw)
+        (current-buffer))))
+
+(defun neon--pane-redraw ()
+  "Redraw the `*neon*' sidebar pane."
+  (interactive)
+  (when-let* ((buf (get-buffer neon--pane-name)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        ;; Server status
+        (if (neon-server-running-p)
+            (insert (propertize "● Server live" 'face 'neon-status-ok-face) "\n")
+          (insert (propertize "○ Server stopped" 'face 'warning) "\n"))
+        ;; Active walkthrough
+        (when neon--walkthrough
+          (let ((stops (plist-get neon--walkthrough :stops))
+                (cur (plist-get neon--walkthrough :index)))
+            (insert "\n"
+                    (propertize (format "Tour: %s" (plist-get neon--walkthrough :title))
+                                'face 'font-lock-function-name-face)
+                    "\n")
+            (dotimes (i (length stops))
+              (let* ((stop (aref stops i))
+                     (label (or (plist-get stop :title)
+                                (file-name-nondirectory (plist-get stop :file))))
+                     (prefix (if (= i cur) "▸ " "  "))
+                     (face (if (= i cur) 'bold 'default)))
+                (insert (propertize (concat prefix (format "%d. %s" (1+ i) label) neon--row-fill)
+                                    'face face
+                                    'neon-stop-index i
+                                    'mouse-face 'highlight
+                                    'help-echo "Click or RET to jump to this stop")
+                        "\n")))))
+        ;; Open *neon: ...* buffers
+        (let ((nbufs (seq-filter (lambda (b) (string-prefix-p "*neon:" (buffer-name b)))
+                                 (buffer-list))))
+          (when nbufs
+            (insert "\n" (propertize "Buffers" 'face 'font-lock-function-name-face) "\n")
+            (dolist (b nbufs)
+              (let ((short (string-remove-suffix "*" (string-remove-prefix "*neon: " (buffer-name b)))))
+                (insert (propertize (concat "  ◆ " short neon--row-fill)
+                                    'neon-buffer b
+                                    'mouse-face 'highlight
+                                    'help-echo "Click or RET to open buffer")
+                        "\n")))))
+        ;; Recent activity
+        (when neon--activity
+          (insert "\n" (propertize "Recent" 'face 'font-lock-function-name-face) "\n")
+          (dolist (item (seq-take neon--activity 6))
+            (insert (propertize (format "  %s %s\n" (car item) (cdr item))
+                                'face 'shadow))))
+        (goto-char (point-min))))))
+
+(defvar neon--pane-redraw-timer nil)
+
+(defun neon--schedule-pane-redraw ()
+  "Redraw the `*neon*' pane when Emacs is idle."
+  (unless (timerp neon--pane-redraw-timer)
+    (setq neon--pane-redraw-timer
+          (run-with-idle-timer 0.1 nil
+                               (lambda ()
+                                 (setq neon--pane-redraw-timer nil)
+                                 (neon--pane-redraw))))))
+
+(defun neon-pane-show ()
+  "Display the `*neon*' pane in the left sidebar below Treemacs."
+  (interactive)
+  (let ((win (display-buffer-in-side-window
+              (neon--pane-buffer)
+              `((side . left) (slot . 1) (window-height . ,neon-pane-height)
+                (window-parameters . ((no-other-window . t)
+                                      (no-delete-other-windows . t)))))))
+    (set-window-dedicated-p win t)
+    win))
+
+(defun neon-sidebar-toggle ()
+  "Toggle the left sidebar: Treemacs on top, Neon pane below."
+  (interactive)
+  (require 'treemacs)
+  (let ((pane-win (get-buffer-window neon--pane-name)))
+    (if (or (eq (treemacs-current-visibility) 'visible) pane-win)
+        (progn
+          (when (eq (treemacs-current-visibility) 'visible)
+            (when-let* ((tw (treemacs-get-local-window)))
+              (delete-window tw)))
+          (when (window-live-p pane-win)
+            (delete-window pane-win)))
+      (let ((origin (selected-window)))
+        (treemacs)
+        (neon-pane-show)
+        (when (window-live-p origin)
+          (select-window origin))))))
+
+;;;; Interactive buffer switcher for Neon buffers & log
+
+(defun neon-switch-buffer ()
+  "Switch to one of the open `*neon: ...*' buffers."
+  (interactive)
+  (let ((names (delq nil (mapcar (lambda (b)
+                                   (when (string-prefix-p "*neon:" (buffer-name b))
+                                     (buffer-name b)))
+                                 (buffer-list)))))
+    (if names
+        (switch-to-buffer (completing-read "Neon buffer: " names nil t))
+      (message "No *neon: ...* buffers open"))))
+
+(defun neon-show-log ()
+  "Open the `*neon-log*' activity buffer."
+  (interactive)
+  (pop-to-buffer (get-buffer-create "*neon-log*")))
+
+;;;; F2 Transient Menu
+
+(transient-define-prefix neon-menu ()
+  "Neon (Antigravity) Emacs control."
+  [["Neon"
+    ("b" "Switch *neon:* buffer" neon-switch-buffer)
+    ("n" "Next tour stop" neon-walkthrough-next :if (lambda () neon--walkthrough))
+    ("p" "Previous tour stop" neon-walkthrough-prev :if (lambda () neon--walkthrough))
+    ("c" "Clear highlights" neon-clear)
+    ("l" "Activity log" neon-show-log)]
+   ["Layout"
+    ("1" "Single window" neon-layout-single)
+    ("2" "Code + Magit" neon-layout-review)
+    ("3" "Code + Julia REPL" neon-layout-repl)]])
+
+;;;; Startup hook
+
+(when neon-auto-start-server
+  (add-hook 'emacs-startup-hook #'neon-ensure-server))
+
+(provide 'neon-bridge)
+;;; neon-bridge.el ends here

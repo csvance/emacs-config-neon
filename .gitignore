@@ -1,0 +1,30 @@
+# Machine-local settings and Customize output
+local.el
+custom.el
+
+# Installed packages, native-comp cache, and runtime state
+.cache/
+elpa/
+eln-cache/
+backups/
+auto-save-list/
+tree-sitter/
+transient/
+recentf
+recentf.eld
+places
+places.eld
+history
+bookmarks
+tramp
+url/
+treemacs-persist
+treemacs-persist~
+treemacs-persist-at-last-error
+projects
+*.elc
+*~
+.#*
+#*#
+__pycache__/
+*.pyc

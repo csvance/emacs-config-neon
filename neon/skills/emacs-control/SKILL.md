@@ -1,0 +1,56 @@
+---
+name: emacs-control
+description: >-
+  Control the user's live Emacs IDE (via the `emacs` MCP server) to inspect
+  editor state, read JETLS diagnostics, open files with highlights, bring up
+  Magit to review changes, launch interactive guided walkthroughs, display
+  rendered Markdown reports, and evaluate code in the shared Julia REPL.
+---
+
+# Emacs Live Control Workflow
+
+When the `emacs` MCP server is connected, treat Emacs as your shared visual
+workspace with the user — not just a text editor on disk.
+
+## When to use Emacs tools proactively
+
+1. **Orient from what the user is looking at**:
+   - Call `emacs_state` when the user says "this file", "this function",
+     "the error here", or "what I selected" to see their active buffer, cursor
+     line, and highlighted region.
+   - Call `emacs_diagnostics` to inspect live JETLS/Flymake type errors and
+     warnings without waiting for a separate run.
+
+2. **Show, don't just tell**:
+   - After editing code across 1–2 locations, call `emacs_show_file` on the key
+     change (with `line`, `end_line`, and a concise `note`), or `emacs_show_magit`
+     (`mode: "status"` or `"diff"`, `side_by_side: true`) so the user can
+     immediately review hunks and stage/commit in Magit.
+   - After a multi-file refactor or non-trivial change, call
+     `emacs_start_walkthrough` with an ordered list of stops so the user can
+     step through your changes interactively (`F2 n` / `F2 p` or `M-]` / `M-[`).
+   - For structured reports, benchmark tables, or architecture comparisons,
+     call `emacs_show_buffer` with `mode: "markdown"` and `rendered: true` so
+     Emacs displays box-drawn tables and scaled headings in `*neon: <title>*`.
+   - For architecture flows, pipelines, call graphs, or state machines, call
+     `emacs_show_diagram` to display a zero-image, Catppuccin-colored Unicode
+     diagram where nodes are clickable buttons (`mouse-1` or `TAB`/`RET`) that
+     jump straight to `file:line` in an adjacent window.
+
+3. **Share the live Julia session**:
+   - Use `emacs_julia_eval` to run interactive snippets in the user's warm
+     per-project Julia REPL (with Revise loaded), or `emacs_run_compile` for
+     `Pkg.test()` runs with clickable Julia stacktrace links.
+
+4. **Full Elisp control**:
+   - Use `emacs_eval` when none of the higher-level tools cover a specific
+     Emacs action (e.g., opening Ediff, toggling a minor mode, querying a buffer).
+
+## Etiquette
+
+- Keep `note` strings short (one line) so they fit cleanly in the header-line banner.
+- Avoid setting `raise: true` on every small call unless the user asked you to
+  bring something up immediately.
+- If `emacsclient` reports the server is not running, proceed normally without
+  failing the task — just mention Emacs isn't running if they asked you to show
+  something in it.

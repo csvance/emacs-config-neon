@@ -1,0 +1,14 @@
+;;; local.el.example --- Machine-specific Emacs settings (copy to local.el) -*- lexical-binding: t; -*-
+
+;; Projects shown in Treemacs and registered with project.el at startup.
+;; (setq my/projects '("~/Git/MyPackage.jl" "~/Git/OtherPkg.jl"))
+
+;; Override font family / size (height is in 1/10 pt, so 110 = 11pt).
+;; (setq my/font-family "JuliaMono"
+;;       my/font-height 115)
+
+;; Custom Julia executable path (if not on default PATH).
+;; (setq julia-ide-executable (expand-file-name "~/.juliaup/bin/julia"))
+
+;; Raise Emacs window automatically when Neon opens a file or Magit.
+;; (setq neon-raise-frame-on-show t)
