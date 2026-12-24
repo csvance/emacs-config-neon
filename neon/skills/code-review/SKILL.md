@@ -60,9 +60,10 @@ diffs, inline annotation cards, and a tight sign-off / revision loop.
      `base`, `overview_diagram`, `overview_links`, `commits`, and `raise: true`.
      (`emacs_start_review` automatically records this session as the review's
      owner so pressing `S` routes back here even with multiple terminals open.)
-   - Arm the background event watcher (`watch_cmd` from `emacs_register_session`,
-     or `emacs_wait_event`) so pressing `S` in Emacs wakes this session directly
-     with zero copy-paste.
+   - If the user is actively reviewing now, you can call **`emacs_wait_event`**
+     (pure MCP, with `notifications/progress` keepalives) so pressing `S` in
+     Emacs wakes this session directly with zero copy-paste; otherwise leave
+     the session idle (pressing `S` copies the handoff prompt cleanly).
    - Tell the user the commit stack is ready in `*neon-review*` (and mirrored in
      the `*neon*` sidebar pane) and remind them of the review keys:
      - `RET` — inspect commit side-by-side (per-commit diagram + syntax-highlighted inline commit diff)

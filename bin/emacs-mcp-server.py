@@ -21,7 +21,7 @@ from typing import Any
 
 SERVER_INFO = {
     "name": "emacs-neon",
-    "version": "0.4.0",
+    "version": "0.4.1",
 }
 
 PROTOCOL_VERSION = "2025-03-26"
@@ -31,10 +31,11 @@ SERVER_INSTRUCTIONS = (
     "Call emacs_register_session early with a concise 2-5 word topic label so "
     "the user can identify and target this terminal session in Emacs's *neon* "
     "sidebar when multiple Neon/Claude sessions are open. Use emacs_wait_event "
-    "(or run the watch_cmd returned by emacs_register_session in the background) "
-    "to receive right-click Explain requests and Code Review submissions from "
-    "Emacs without copy/paste. Use emacs_state and emacs_diagnostics to inspect "
-    "the editor; emacs_show_file, emacs_annotate, emacs_start_walkthrough, "
+    "on-demand (e.g. after emacs_start_review or when asked to listen) to "
+    "receive right-click Ask Neon requests and Code Review submissions without "
+    "copy/paste; it emits MCP notifications/progress keepalives while waiting. "
+    "Use emacs_state and emacs_diagnostics to inspect the editor; "
+    "emacs_show_file, emacs_annotate, emacs_start_walkthrough, "
     "emacs_show_diagram, emacs_show_buffer, and emacs_show_magit to guide the "
     "user visually; emacs_start_review, emacs_review_feedback, and "
     "emacs_resolve_review_comments for commit-by-commit code reviews; "
@@ -359,16 +360,21 @@ TOOLS: list[dict[str, Any]] = [
         "name": "emacs_wait_event",
         "description": (
             "Mark this session as actively listening (green dot in Emacs *neon* sidebar) "
-            "and wait for the next event routed to this session from Emacs (such as a "
-            "right-click Explain request or a Code Review submission). Returns immediately "
-            "when an event arrives, or returns {timed_out: true} after `timeout` seconds."
+            "and wait for the next event routed to this session from Emacs (right-click "
+            "Ask Neon or Code Review Submit). Emits MCP notifications/progress keepalives "
+            "while waiting to prevent idle timeouts. Use on-demand during active review "
+            "or Q&A so idle sessions do not look busy."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "timeout": {
                     "type": "integer",
-                    "description": "Max seconds to wait before returning timed_out=true (default 55, max 600).",
+                    "description": "Max seconds to wait before returning timed_out=true (default 120, max 1800).",
+                },
+                "keepalive_interval": {
+                    "type": "integer",
+                    "description": "Seconds between MCP progress keepalive notifications (default 15).",
                 },
                 "label": {
                     "type": "string",
@@ -950,7 +956,28 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+def send_progress(
+    progress_token: str | int | None,
+    progress: float,
+    total: float | None = None,
+    message: str | None = None,
+) -> None:
+    """Emit an MCP notifications/progress keepalive if the client gave a token."""
+    if progress_token is None:
+        return
+    params: dict[str, Any] = {"progressToken": progress_token, "progress": progress}
+    if total is not None:
+        params["total"] = total
+    if message:
+        params["message"] = message
+    send({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+
+
+def call_tool(
+    name: str,
+    args: dict[str, Any],
+    progress_token: str | int | None = None,
+) -> tuple[bool, str]:
     if name == "emacs_register_session":
         label = str(args["label"]).strip()
         SESSION_STATE["label"] = label
@@ -976,16 +1003,22 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
     if name == "emacs_wait_event":
         if args.get("label"):
             SESSION_STATE["label"] = str(args["label"]).strip()
-        timeout = max(1, min(600, int(args.get("timeout", 55))))
+        timeout = max(1, min(1800, int(args.get("timeout", 120))))
+        keepalive = max(1, min(60, int(args.get("keepalive_interval", 15))))
         SESSION_STATE["listening"] = True
         _write_session_state(notify_emacs=True)
-        deadline = time.monotonic() + timeout
+        start = time.monotonic()
+        deadline = start + timeout
+        next_keepalive = start + keepalive
+        send_progress(progress_token, 0, timeout, "Listening for Emacs event...")
         try:
             while True:
                 ev = _pop_inbox_event()
                 if ev is not None:
+                    send_progress(progress_token, timeout, timeout, "Emacs event received")
                     return True, json.dumps({"ok": True, "timed_out": False, "event": ev})
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     return True, json.dumps(
                         {
                             "ok": True,
@@ -993,6 +1026,15 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
                             "session_id": SESSION_STATE["session_id"],
                         }
                     )
+                if now >= next_keepalive:
+                    elapsed = int(now - start)
+                    send_progress(
+                        progress_token,
+                        elapsed,
+                        timeout,
+                        f"Waiting for Emacs event ({elapsed}s / {timeout}s)...",
+                    )
+                    next_keepalive = now + keepalive
                 time.sleep(0.2)
         finally:
             SESSION_STATE["listening"] = False
@@ -1144,8 +1186,10 @@ def handle_message(msg: dict[str, Any]) -> None:
     elif method == "tools/call":
         tool_name = params.get("name", "")
         tool_args = params.get("arguments") or {}
+        meta = params.get("_meta") or {}
+        progress_token = meta.get("progressToken") if isinstance(meta, dict) else None
         try:
-            ok, output = call_tool(tool_name, tool_args)
+            ok, output = call_tool(tool_name, tool_args, progress_token=progress_token)
         except KeyError as exc:
             ok, output = False, f"Missing required argument: {exc}"
         except Exception as exc:  # noqa: BLE001

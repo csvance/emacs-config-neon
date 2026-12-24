@@ -17,13 +17,14 @@ When running alongside multiple Neon or Claude Code terminals (even in the same 
      as soon as the user's task is clear (and update it if the topic shifts) so
      Emacs's `*neon*` sidebar and right-click menu show a clear name (e.g.
      `● Neon: MPI comm lowering` vs `● Claude: Shardy padding`).
-2. **Zero-copy-paste Emacs events**:
-   - `emacs_register_session` returns a `watch_cmd` (`python3 -u .../bin/emacs-watch-events.py --session <id>`).
-   - When the user asks you to listen for Emacs actions (or right after starting
-     a code review), arm a listener so right-click **Explain** actions and
-     Review **`S` Submit** wake this exact session automatically:
-     - In **Antigravity (`agy`)**: run `watch_cmd` in the background (`run_command` with `WaitMsBeforeAsync: 500`) for zero-timeout reactive wakeup; after handling an event, re-arm it if the user is still exploring/reviewing.
-     - In **Claude Code**: run `watch_cmd` as a background task or call `emacs_wait_event`.
+2. **On-demand zero-copy-paste listening (`emacs_wait_event`)**:
+   - Prefer the pure-MCP **`emacs_wait_event`** tool (which emits MCP
+     `notifications/progress` keepalives while waiting) **on-demand** — e.g.
+     when the user asks you to listen for Emacs clicks/questions or right after
+     starting a code review — rather than leaving a background watcher running
+     continuously when the session should appear idle.
+   - When the session is idle (not waiting on `emacs_wait_event`), Emacs falls
+     back cleanly to copying the prompt to the clipboard.
 3. **Match the requested visual style**:
    - For `"annotate"` or focused `"ask"` questions (e.g. "what is this flag?"),
      default to **inline annotation cards (`emacs_annotate`)** right on the code
