@@ -24,6 +24,7 @@ Emacs runs `(server-start)` automatically so Neon can inspect buffers, read JETL
 | Key | Action |
 |---|---|
 | `F2 r` / `C-c r` | **Code review menu**: overview diagram, commit diff/diagram/walkthrough, comment, approve, submit |
+| `F2 e` / `d` / `E` / `w` / `?` | **Explain at point** (also via **Right-Click → ◆ Explain with Neon ▸**): inline cards, diagram, both, walkthrough, or ask |
 | `F2 b` | Switch to a `*neon: ...*` buffer (diagrams, reports) |
 | `F2 n` / `M-]` | Next stop in Neon's guided walkthrough |
 | `F2 p` / `M-[` | Previous stop in Neon's guided walkthrough |

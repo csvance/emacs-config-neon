@@ -98,6 +98,9 @@
 (defvar neon--walkthrough nil
   "Active walkthrough plist: (:title STRING :stops VECTOR :index INT).")
 
+(defvar neon--pending-request nil
+  "Latest right-click explain/ask request queued from Emacs for the agent.")
+
 (defvar neon--last-status "ready"
   "Short status string shown in the mode-line / sidebar.")
 
@@ -267,7 +270,19 @@
                           :index ,(plist-get neon-review--session :index)
                           :total ,(length (plist-get neon-review--session :commits))
                           :verdict ,(plist-get neon-review--session :overall_verdict))
-                      :null)))))))
+                      :null)
+           :pending_request ,(if neon--pending-request
+                                 `(:style ,(plist-get neon--pending-request :style)
+                                   :file ,(or (plist-get neon--pending-request :file) :null)
+                                   :buffer ,(or (plist-get neon--pending-request :buffer) :null)
+                                   :start_line ,(plist-get neon--pending-request :start_line)
+                                   :end_line ,(plist-get neon--pending-request :end_line)
+                                   :symbol ,(or (plist-get neon--pending-request :symbol) :null)
+                                   :scope ,(or (plist-get neon--pending-request :scope) "line")
+                                   :question ,(or (plist-get neon--pending-request :question) :null)
+                                   :code ,(or (plist-get neon--pending-request :code) "")
+                                   :created_at ,(or (plist-get neon--pending-request :created_at) ""))
+                               :null)))))))
 
 (defun neon-bridge-read-buffer (&optional target start-line end-line)
   "Return JSON with text from TARGET (buffer or file; default active buffer).
@@ -528,6 +543,7 @@ become clickable jump targets inside the diagram."
                                                      'neon-link-line line)))
                       (put-text-property beg end 'face `(:foreground ,hex :weight bold)))))))))
         (goto-char (point-min))))
+    (setq neon--pending-request nil)
     (neon--maybe-raise raise)
     (neon--log "Showed diagram %s" title)
     (neon--json `(:ok t :buffer ,buf-name))))
@@ -707,6 +723,7 @@ Each annotation object supports:
             (goto-char (point-min))
             (forward-line (max 0 (1- first-line)))
             (recenter 4)))
+        (setq neon--pending-request nil)
         (neon--maybe-raise raise)
         (neon--log "Annotated %s (%d notes)" (file-name-nondirectory path) (length items))
         (neon--json `(:ok t :file ,path :count ,(length items)))))))
@@ -745,7 +762,8 @@ Each annotation object supports:
                                     :false-object nil)))
     (if (or (not (vectorp parsed)) (= (length parsed) 0))
         (neon--json `(:ok :false :error "Walkthrough requires a non-empty JSON array of stops"))
-      (setq neon--walkthrough (list :title title :stops parsed :index 0))
+      (setq neon--walkthrough (list :title title :stops parsed :index 0)
+            neon--pending-request nil)
       (neon--walkthrough-show-index 0)
       (neon--maybe-raise raise)
       (neon--log "Started walkthrough: %s (%d stops)" title (length parsed))
@@ -772,10 +790,11 @@ Each annotation object supports:
                (length (plist-get neon--walkthrough :stops))))))
 
 (defun neon-clear ()
-  "Clear Neon highlights, header notes, and any active walkthrough."
+  "Clear Neon highlights, header notes, pending request, and any active walkthrough."
   (interactive)
   (neon-clear-highlights)
-  (setq neon--walkthrough nil)
+  (setq neon--walkthrough nil
+        neon--pending-request nil)
   (neon--schedule-pane-redraw)
   (message "Cleared Neon highlights and walkthrough"))
 
@@ -920,6 +939,12 @@ Supports one or more top-level Elisp forms."
       (require 'neon-review)
       (neon-review-open-commit ridx)
       t))
+   ((get-text-property (point) 'neon-pending-request)
+    (when-let* ((prompt (and neon--pending-request
+                             (plist-get neon--pending-request :prompt))))
+      (kill-new prompt)
+      (message "Re-copied Neon request to clipboard"))
+    t)
    ((when-let* ((idx (get-text-property (point) 'neon-stop-index)))
       (neon--walkthrough-show-index idx)
       t))
@@ -954,6 +979,20 @@ Supports one or more top-level Elisp forms."
         (when (and (boundp 'neon-review--session) neon-review--session
                    (fboundp 'neon-review-insert-sidebar-section))
           (neon-review-insert-sidebar-section neon--row-fill))
+        ;; Queued explain/ask request
+        (when neon--pending-request
+          (let* ((style (plist-get neon--pending-request :style))
+                 (file (plist-get neon--pending-request :file))
+                 (label (format "%s:%d"
+                                (if file (file-name-nondirectory file)
+                                  (or (plist-get neon--pending-request :buffer) "buffer"))
+                                (or (plist-get neon--pending-request :start_line) 1))))
+            (insert "\n" (propertize "Queued Request" 'face 'font-lock-function-name-face) "\n")
+            (insert (propertize (concat "  ◆ " style " (" label ")" neon--row-fill)
+                                'neon-pending-request t
+                                'mouse-face 'highlight
+                                'help-echo "Click or RET to re-copy prompt to clipboard")
+                    "\n")))
         ;; Active walkthrough
         (when neon--walkthrough
           (let ((stops (plist-get neon--walkthrough :stops))
@@ -1052,6 +1091,190 @@ Supports one or more top-level Elisp forms."
   (interactive)
   (pop-to-buffer (get-buffer-create "*neon-log*")))
 
+;;;; Right-click Context Menu: Explain / Diagram / Ask with Neon
+
+(defun neon--explain-target (&optional pos)
+  "Capture (:file :buffer :start_line :end_line :symbol :scope :code) at POS or point.
+Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
+  (save-excursion
+    (let* ((use-reg (use-region-p))
+           (sym nil)
+           (scope "line")
+           beg end)
+      (if use-reg
+          (setq beg (region-beginning)
+                end (region-end)
+                scope "selection"
+                sym (save-excursion (goto-char beg) (thing-at-point 'symbol t)))
+        (when pos (goto-char pos))
+        (setq sym (thing-at-point 'symbol t))
+        (cond
+         ((and (fboundp 'treesit-parser-list) (treesit-parser-list)
+               (fboundp 'treesit-defun-at-point)
+               (when-let* ((node (treesit-defun-at-point)))
+                 (setq beg (treesit-node-start node)
+                       end (treesit-node-end node)
+                       scope "defun")
+                 t)))
+         ((when-let* ((bounds (bounds-of-thing-at-point 'defun)))
+            (setq beg (car bounds)
+                  end (cdr bounds)
+                  scope "defun")
+            t))
+         (t
+          (setq beg (line-beginning-position)
+                end (line-end-position)
+                scope "line"))))
+      (let* ((start-line (line-number-at-pos beg))
+             (end-line (line-number-at-pos
+                        (if (and (> end beg) (save-excursion (goto-char end) (bolp)))
+                            (1- end)
+                          end)))
+             (raw (buffer-substring-no-properties beg end))
+             (code (if (> (length raw) 6000)
+                       (concat (substring raw 0 6000) "\n... [truncated]")
+                     raw)))
+        (pulse-momentary-highlight-region beg (min (point-max) (1+ end)))
+        (list :file (and buffer-file-name (expand-file-name buffer-file-name))
+              :buffer (buffer-name)
+              :start_line start-line
+              :end_line end-line
+              :symbol sym
+              :scope scope
+              :code code)))))
+
+(defun neon--queue-explain (style &optional question pos)
+  "Queue an explain request of STYLE for code at POS/point/region and copy prompt."
+  (let* ((target (neon--explain-target pos))
+         (file (plist-get target :file))
+         (buf-name (plist-get target :buffer))
+         (sline (plist-get target :start_line))
+         (eline (plist-get target :end_line))
+         (sym (plist-get target :symbol))
+         (loc (if file
+                  (if (> eline sline)
+                      (format "%s:%d-%d" file sline eline)
+                    (format "%s:%d" file sline))
+                (format "buffer %s lines %d-%d" buf-name sline eline)))
+         (subj (if (and sym (not (string-empty-p sym)))
+                   (format "`%s` (%s)" sym loc)
+                 loc))
+         (prompt
+          (pcase style
+            ("annotate"
+             (format "Explain %s using inline Emacs annotations (emacs_annotate with collapsible cards/pills)."
+                     subj))
+            ("diagram"
+             (format "Build a clickable Emacs architecture diagram (emacs_show_diagram) explaining %s and how it connects to callers/callees/data flow."
+                     subj))
+            ("diagram+annotate"
+             (format "Explain %s in Emacs with BOTH a clickable architecture diagram (emacs_show_diagram) and inline code annotations (emacs_annotate)."
+                     subj))
+            ("walkthrough"
+             (format "Walk me through %s and its surrounding flow in Emacs using emacs_start_walkthrough with inline annotations."
+                     subj))
+            ("ask"
+             (format "About %s: %s (show your explanation visually in Emacs with emacs_annotate and/or emacs_show_diagram)."
+                     subj (or question "")))
+            (_ (format "Explain %s visually in Emacs." subj)))))
+    (setq neon--pending-request
+          (append target
+                  (list :style style
+                        :question question
+                        :prompt prompt
+                        :created_at (format-time-string "%H:%M:%S"))))
+    (kill-new prompt)
+    (neon--log "Queued %s for %s:%d"
+               style (if file (file-name-nondirectory file) buf-name) sline)
+    (neon--schedule-pane-redraw)
+    (message "◆ Copied Neon %s prompt (%s) — paste into Neon / Claude Code"
+             style (if file
+                       (format "%s:%d-%d" (file-name-nondirectory file) sline eline)
+                     buf-name))))
+
+(defun neon-explain-inline ()
+  "Queue an inline-annotation explanation (`emacs_annotate') for selection/defun at point."
+  (interactive)
+  (neon--queue-explain "annotate"))
+
+(defun neon-explain-diagram ()
+  "Queue a clickable architecture diagram (`emacs_show_diagram') for selection/defun at point."
+  (interactive)
+  (neon--queue-explain "diagram"))
+
+(defun neon-explain-both ()
+  "Queue both a clickable diagram and inline annotations for selection/defun at point."
+  (interactive)
+  (neon--queue-explain "diagram+annotate"))
+
+(defun neon-explain-walkthrough ()
+  "Queue a multi-stop guided walkthrough (`emacs_start_walkthrough') for selection/defun at point."
+  (interactive)
+  (neon--queue-explain "walkthrough"))
+
+(defun neon-ask-at-point ()
+  "Ask Neon / Claude Code a custom question about the selection/defun at point."
+  (interactive)
+  (let* ((sym (thing-at-point 'symbol t))
+         (q (string-trim
+             (read-string (if sym
+                              (format "Ask Neon about `%s`: " sym)
+                            "Ask Neon about this code: ")))))
+    (when (string-empty-p q)
+      (user-error "Empty question cancelled"))
+    (neon--queue-explain "ask" q)))
+
+(defun neon-context-menu (menu click)
+  "Add a \"◆ Explain with Neon\" submenu to the right-click context menu."
+  (when (and (or buffer-file-name (derived-mode-p 'prog-mode 'text-mode 'conf-mode))
+             (not (derived-mode-p 'treemacs-mode 'neon-pane-mode)))
+    (let* ((pos (posn-point (event-start click)))
+           (sub (make-sparse-keymap "Explain with Neon")))
+      (define-key-after sub [neon-explain-both]
+        `(menu-item "Diagram + Inline Annotations"
+                    ,(lambda () (interactive) (neon--queue-explain "diagram+annotate" nil pos))
+                    :help "Copy prompt for clickable diagram + inline callout cards"))
+      (define-key-after sub [neon-explain-inline]
+        `(menu-item "Explain Inline (Annotation Cards)"
+                    ,(lambda () (interactive) (neon--queue-explain "annotate" nil pos))
+                    :help "Copy prompt for collapsible inline code annotations"))
+      (define-key-after sub [neon-explain-diagram]
+        `(menu-item "Architecture Diagram"
+                    ,(lambda () (interactive) (neon--queue-explain "diagram" nil pos))
+                    :help "Copy prompt for a clickable Unicode architecture diagram"))
+      (define-key-after sub [neon-explain-walk]
+        `(menu-item "Guided Walkthrough"
+                    ,(lambda () (interactive) (neon--queue-explain "walkthrough" nil pos))
+                    :help "Copy prompt for a multi-stop guided walkthrough"))
+      (define-key-after sub [neon-explain-sep] '(menu-item "--"))
+      (define-key-after sub [neon-ask]
+        `(menu-item "Ask Neon about this…"
+                    ,(lambda () (interactive)
+                       (let* ((sym (save-excursion (when pos (goto-char pos))
+                                                   (thing-at-point 'symbol t)))
+                              (q (string-trim
+                                  (read-string (if sym
+                                                   (format "Ask Neon about `%s`: " sym)
+                                                 "Ask Neon about this code: ")))))
+                         (unless (string-empty-p q)
+                           (neon--queue-explain "ask" q pos))))
+                    :help "Ask a custom question about the selected or clicked code"))
+      (when (and (boundp 'neon-review--session) neon-review--session
+                 (fboundp 'neon-review-add-comment))
+        (define-key-after sub [neon-review-sep] '(menu-item "--"))
+        (define-key-after sub [neon-review-comment]
+          `(menu-item "✎ Add Review Comment Here"
+                      ,(lambda () (interactive)
+                         (when (and pos (not (use-region-p))) (goto-char pos))
+                         (neon-review-add-comment))
+                      :help "Open the multiline review comment composer at this line")))
+      (define-key-after menu [neon-sep] '(menu-item "--"))
+      (define-key-after menu [neon-explain-submenu]
+        `(menu-item "◆ Explain with Neon" ,sub))))
+  menu)
+
+(add-hook 'context-menu-functions #'neon-context-menu 60)
+
 ;;;; F2 Transient Menu
 
 (transient-define-prefix neon-menu ()
@@ -1063,6 +1286,12 @@ Supports one or more top-level Elisp forms."
     ("p" "Previous tour stop" neon-walkthrough-prev :if (lambda () neon--walkthrough))
     ("c" "Clear highlights" neon-clear)
     ("l" "Activity log" neon-show-log)]
+   ["Explain at Point"
+    ("e" "Explain inline (cards)" neon-explain-inline)
+    ("d" "Architecture diagram" neon-explain-diagram)
+    ("E" "Diagram + inline cards" neon-explain-both)
+    ("w" "Guided walkthrough" neon-explain-walkthrough)
+    ("?" "Ask Neon…" neon-ask-at-point)]
    ["Layout"
     ("1" "Single window" neon-layout-single)
     ("2" "Code + Magit" neon-layout-review)

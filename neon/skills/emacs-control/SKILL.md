@@ -12,8 +12,13 @@ workspace with the user — not just a text editor on disk.
 
 1. **Orient from what the user is looking at**:
    - Call `emacs_state` when the user says "this file", "this function",
-     "the error here", or "what I selected" to see their active buffer, cursor
-     line, and highlighted region.
+     "the error here", "what I selected", or "handle my Emacs request" to see
+     their active buffer, cursor line, highlighted region, and any queued
+     right-click `:pending_request` (`style`: `annotate`, `diagram`,
+     `diagram+annotate`, `walkthrough`, or `ask`).
+   - When `:pending_request` is present (or the user pastes a right-click
+     Explain prompt), honor the requested visual output directly in Emacs
+     (`emacs_annotate`, `emacs_show_diagram`, or `emacs_start_walkthrough`).
    - Call `emacs_diagnostics` to inspect live JETLS/Flymake type errors and
      warnings without waiting for a separate run.
 
