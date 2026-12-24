@@ -1328,8 +1328,10 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
               :scope scope
               :code code)))))
 
-(defun neon--queue-explain (style &optional question pos)
-  "Queue an explain request of STYLE for code at POS/point/region and copy prompt."
+(defun neon--queue-explain (style &optional question pos target-session-id)
+  "Queue an explain request of STYLE for code at POS/point/region.
+Routes directly to TARGET-SESSION-ID (or active target) when listening, else
+copies the prompt to the clipboard."
   (let* ((target (neon--explain-target pos))
          (file (plist-get target :file))
          (buf-name (plist-get target :buffer))
@@ -1359,7 +1361,7 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
              (format "Walk me through %s and its surrounding flow in Emacs using emacs_start_walkthrough with inline annotations."
                      subj))
             ("ask"
-             (format "About %s: %s (explain inline directly on the code using emacs_annotate; only add a diagram if the question asks about multi-component architecture)."
+             (format "About %s: %s (reply with an inline annotation bubble directly on this code via emacs_annotate — no extra diagram unless asked)."
                      subj (or question "")))
             (_ (format "Explain %s visually in Emacs." subj)))))
     (setq neon--pending-request
@@ -1368,6 +1370,8 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
                         :question question
                         :prompt prompt
                         :created_at (format-time-string "%H:%M:%S"))))
+    (when target-session-id
+      (setq neon--target-session-id target-session-id))
     (let* ((event `(:type "explain_request"
                     :style ,style
                     :file ,(or file :null)
@@ -1379,7 +1383,7 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
                     :question ,(or question :null)
                     :prompt ,prompt
                     :code ,(or (plist-get target :code) "")))
-           (dispatch (neon--dispatch-event event))
+           (dispatch (neon--dispatch-event event target-session-id))
            (status (car dispatch))
            (target-sess (cdr dispatch))
            (loc-short (if file
@@ -1431,65 +1435,50 @@ Prefers active selection; else enclosing tree-sitter/Elisp defun; else line."
       (user-error "Empty question cancelled"))
     (neon--queue-explain "ask" q)))
 
+(defun neon--ask-client-at-pos (pos &optional sess)
+  "Prompt for a question about code at POS and send to SESS (or clipboard)."
+  (let* ((sym (save-excursion (when (and pos (not (use-region-p))) (goto-char pos))
+                              (thing-at-point 'symbol t)))
+         (who (if sess (neon--session-short-name sess) "Neon"))
+         (q (string-trim
+             (read-string (if sym
+                              (format "Ask %s about `%s`: " who sym)
+                            (format "Ask %s about this code: " who))))))
+    (unless (string-empty-p q)
+      (neon--queue-explain "ask" q pos (and sess (plist-get sess :session_id))))))
+
 (defun neon-context-menu (menu click)
-  "Add a \"◆ Explain with Neon\" submenu to the right-click context menu."
+  "Add a \"◆ Ask Neon\" right-click menu to pick an agent session and ask inline."
   (when (and (or buffer-file-name (derived-mode-p 'prog-mode 'text-mode 'conf-mode))
              (not (derived-mode-p 'treemacs-mode 'neon-pane-mode)))
+    (neon--scan-sessions)
     (let* ((pos (posn-point (event-start click)))
-           (sub (make-sparse-keymap "Explain with Neon")))
-      (define-key-after sub [neon-explain-both]
-        `(menu-item "Diagram + Inline Annotations"
-                    ,(lambda () (interactive) (neon--queue-explain "diagram+annotate" nil pos))
-                    :help "Copy prompt for clickable diagram + inline callout cards"))
-      (define-key-after sub [neon-explain-inline]
-        `(menu-item "Explain Inline (Annotation Cards)"
-                    ,(lambda () (interactive) (neon--queue-explain "annotate" nil pos))
-                    :help "Copy prompt for collapsible inline code annotations"))
-      (define-key-after sub [neon-explain-diagram]
-        `(menu-item "Architecture Diagram"
-                    ,(lambda () (interactive) (neon--queue-explain "diagram" nil pos))
-                    :help "Copy prompt for a clickable Unicode architecture diagram"))
-      (define-key-after sub [neon-explain-walk]
-        `(menu-item "Guided Walkthrough"
-                    ,(lambda () (interactive) (neon--queue-explain "walkthrough" nil pos))
-                    :help "Copy prompt for a multi-stop guided walkthrough"))
-      (define-key-after sub [neon-explain-sep] '(menu-item "--"))
-      (define-key-after sub [neon-ask]
-        `(menu-item "Ask Neon about this…"
-                    ,(lambda () (interactive)
-                       (let* ((sym (save-excursion (when pos (goto-char pos))
-                                                   (thing-at-point 'symbol t)))
-                              (q (string-trim
-                                  (read-string (if sym
-                                                   (format "Ask Neon about `%s`: " sym)
-                                                 "Ask Neon about this code: ")))))
-                         (unless (string-empty-p q)
-                           (neon--queue-explain "ask" q pos))))
-                    :help "Ask a custom question about the selected or clicked code"))
+           (sub (make-sparse-keymap "Ask Neon")))
+      (define-key-after menu [neon-sep] '(menu-item "--"))
+      (if neon--sessions
+          (progn
+            (let ((i 0))
+              (dolist (sess neon--sessions)
+                (let ((s sess)
+                      (key (intern (format "neon-ask-sess-%d" (cl-incf i)))))
+                  (define-key-after sub (vector key)
+                    `(menu-item ,(neon--session-full-name s)
+                                ,(lambda () (interactive) (neon--ask-client-at-pos pos s))
+                                :help "Ask this agent session for an inline annotation bubble")))))
+            (define-key-after menu [neon-ask-submenu]
+              `(menu-item "◆ Ask Neon" ,sub)))
+        (define-key-after menu [neon-ask-direct]
+          `(menu-item "◆ Ask Neon… (clipboard)"
+                      ,(lambda () (interactive) (neon--ask-client-at-pos pos nil))
+                      :help "Ask about this code (copies prompt to clipboard)")))
       (when (and (boundp 'neon-review--session) neon-review--session
                  (fboundp 'neon-review-add-comment))
-        (define-key-after sub [neon-review-sep] '(menu-item "--"))
-        (define-key-after sub [neon-review-comment]
+        (define-key-after menu [neon-review-comment]
           `(menu-item "✎ Add Review Comment Here"
                       ,(lambda () (interactive)
                          (when (and pos (not (use-region-p))) (goto-char pos))
                          (neon-review-add-comment))
-                      :help "Open the multiline review comment composer at this line")))
-      (let ((target (neon--resolve-target-session)))
-        (when neon--sessions
-          (define-key-after sub [neon-target-sep] '(menu-item "--"))
-          (define-key-after sub [neon-target-pick]
-            `(menu-item ,(format "Switch Target Agent… (%d live)" (length neon--sessions))
-                        neon-select-target-session
-                        :help "Choose which Neon / Claude Code terminal receives Emacs actions")))
-        (define-key-after menu [neon-sep] '(menu-item "--"))
-        (define-key-after menu [neon-explain-submenu]
-          `(menu-item ,(if target
-                           (format "◆ Explain with Neon (%s %s)"
-                                   (if (plist-get target :listening) "●" "○")
-                                   (neon--session-short-name target))
-                         "◆ Explain with Neon")
-                      ,sub)))))
+                      :help "Open the multiline review comment composer at this line")))))
   menu)
 
 (add-hook 'context-menu-functions #'neon-context-menu 60)
